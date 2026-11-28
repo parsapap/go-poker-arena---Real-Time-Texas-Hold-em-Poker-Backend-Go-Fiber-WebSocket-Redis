@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { GamePhase } from '@/types/websocket'
 
 export interface Player {
   id: number
@@ -31,7 +32,7 @@ interface GameState {
   players: Player[]
   communityCards: string[]
   holeCards: string[]
-  phase: 'waiting' | 'preflop' | 'flop' | 'turn' | 'river' | 'showdown'
+  phase: GamePhase
   pot: number
   currentBet: number
   myTurn: boolean

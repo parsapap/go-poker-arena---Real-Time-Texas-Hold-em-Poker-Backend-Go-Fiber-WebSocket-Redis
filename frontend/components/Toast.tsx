@@ -1,12 +1,9 @@
 import { motion, AnimatePresence } from 'framer-motion'
-import { X, Trophy, AlertCircle, Info } from 'lucide-react'
+import { X, Trophy, AlertCircle, Info, AlertTriangle } from 'lucide-react'
 import { useEffect } from 'react'
+import type { Toast as ToastData } from '@/types/toast'
 
-export interface ToastProps {
-  id: string
-  type: 'success' | 'error' | 'info' | 'win'
-  message: string
-  duration?: number
+export interface ToastProps extends Omit<ToastData, 'timestamp'> {
   onClose: (id: string) => void
 }
 
@@ -23,6 +20,7 @@ export function Toast({ id, type, message, duration = 5000, onClose }: ToastProp
     success: <Trophy className="w-5 h-5" />,
     error: <AlertCircle className="w-5 h-5" />,
     info: <Info className="w-5 h-5" />,
+    warning: <AlertTriangle className="w-5 h-5" />,
     win: <Trophy className="w-6 h-6" />
   }
 
@@ -30,6 +28,7 @@ export function Toast({ id, type, message, duration = 5000, onClose }: ToastProp
     success: 'from-emerald-500 to-teal-500',
     error: 'from-red-500 to-rose-500',
     info: 'from-blue-500 to-cyan-500',
+    warning: 'from-amber-500 to-orange-500',
     win: 'from-amber-400 to-yellow-500'
   }
 
@@ -75,13 +74,7 @@ export function Toast({ id, type, message, duration = 5000, onClose }: ToastProp
 }
 
 interface ToastContainerProps {
-  toasts: Array<{
-    id: string
-    type: 'success' | 'error' | 'info' | 'win'
-    message: string
-    duration?: number
-    timestamp?: number
-  }>
+  toasts: ToastData[]
   onClose: (id: string) => void
 }
 

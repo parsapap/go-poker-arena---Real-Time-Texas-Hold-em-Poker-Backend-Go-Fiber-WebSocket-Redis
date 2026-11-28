@@ -91,10 +91,10 @@ export default function NotFound() {
           className="mb-8"
         >
           <p className="text-xl text-gray-300 mb-2">
-            Looks like this table doesn't exist!
+            Looks like this table doesn&apos;t exist!
           </p>
           <p className="text-gray-400">
-            The cards have been shuffled, but we can't find what you're looking for.
+            The cards have been shuffled, but we can&apos;t find what you&apos;re looking for.
           </p>
         </motion.div>
 
@@ -132,20 +132,20 @@ export default function NotFound() {
             <motion.div
               key={i}
               initial={{ 
-                x: Math.random() * window.innerWidth,
-                y: -50,
+                top: '-10%',
                 rotate: 0
               }}
-              animate={{ 
-                y: window.innerHeight + 50,
+              animate={{
+                top: '110%',
                 rotate: 360
               }}
               transition={{ 
-                duration: 5 + Math.random() * 5,
-                delay: Math.random() * 2,
+                duration: 5 + (i % 5),
+                delay: i * 0.2,
                 repeat: Infinity,
                 ease: 'linear'
               }}
+              style={{ left: `${5 + i * 10}%` }}
               className="absolute text-4xl opacity-20"
             >
               🪙
