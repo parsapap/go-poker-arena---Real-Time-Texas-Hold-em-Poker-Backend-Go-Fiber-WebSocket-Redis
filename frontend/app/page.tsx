@@ -7,7 +7,7 @@ import Navbar from '@/components/Navbar'
 import CreateRoomModal from '@/components/CreateRoomModal'
 import RoomTable from '@/components/RoomTable'
 import RoomSkeleton from '@/components/RoomSkeleton'
-import { Users, TrendingUp, Zap, Coins } from 'lucide-react'
+import { Users, Coins } from 'lucide-react'
 
 interface User {
   id: number
@@ -40,7 +40,6 @@ interface Room {
 export default function LobbyPage() {
   const router = useRouter()
   const [user, setUser] = useState<User | null>(null)
-  const [userStats, setUserStats] = useState<UserStats | null>(null)
   const [rooms, setRooms] = useState<Room[]>([])
   const [loading, setLoading] = useState(true)
   const [activePlayers, setActivePlayers] = useState(0)
@@ -61,8 +60,7 @@ export default function LobbyPage() {
       })
       
       if (response.ok) {
-        const stats = await response.json()
-        setUserStats(stats)
+        const stats: UserStats = await response.json()
         // Update user chips from fresh stats
         if (stats.chips !== undefined) {
           setUser(prev => prev ? { ...prev, chips: stats.chips, wins: stats.wins, losses: stats.losses } : null)
@@ -277,44 +275,6 @@ export default function LobbyPage() {
     }
   }
 
-  const handleQuickPlay = async () => {
-    try {
-      const token = localStorage.getItem('token')
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'
-      const response = await fetch(`${apiUrl}/api/matchmaking/join`, {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          chips: user?.chips || 1000,
-          skill_rank: 1500,
-        }),
-      })
-
-      if (response.ok) {
-        // Show matchmaking status
-        alert('Joined matchmaking queue! You will be notified when a match is found.')
-      }
-    } catch (error) {
-      console.error('Failed to join matchmaking:', error)
-    }
-  }
-
-  const calculateWinRate = () => {
-    // Use userStats if available (from API), otherwise fall back to user data
-    if (userStats) {
-      return Math.round(userStats.win_rate)
-    }
-    if (!user || (user.wins + user.losses) === 0) return 0
-    return Math.round((user.wins / (user.wins + user.losses)) * 100)
-  }
-
-  const getWins = () => {
-    return userStats?.wins ?? user?.wins ?? 0
-  }
-
   if (!user) return null
 
   return (
@@ -365,30 +325,12 @@ export default function LobbyPage() {
           <span className="text-white/40 text-sm">chips</span>
         </motion.div>
 
-        {/* Quick Play Button */}
-        <motion.button
-          initial={{ opacity: 0, scale: 0.9 }}
-          animate={{ opacity: 1, scale: 1 }}
-          whileHover={{ scale: 1.02 }}
-          whileTap={{ scale: 0.98 }}
-          onClick={handleQuickPlay}
-          className="w-full max-w-2xl mx-auto mb-8 bg-gradient-to-r from-green-500 to-emerald-600 text-white rounded-xl p-6 flex items-center justify-center gap-3 hover:from-green-600 hover:to-emerald-700 transition-all shadow-lg shadow-green-500/20 relative overflow-hidden group"
-        >
-          <motion.div
-            animate={{ scale: [1, 1.2, 1] }}
-            transition={{ duration: 1.5, repeat: Infinity }}
-            className="absolute inset-0 bg-white/10"
-          />
-          <Zap className="w-6 h-6 relative z-10" />
-          <span className="text-xl font-bold relative z-10">Quick Play - Auto Matchmaking</span>
-        </motion.button>
-
         {/* Stats */}
         <motion.div
           initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.1 }}
-          className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-8"
+          className="max-w-md mx-auto mb-8"
         >
           <StatCard
             icon={<Users />}
@@ -396,8 +338,6 @@ export default function LobbyPage() {
             value={activePlayers || '...'}
             pulse
           />
-          <StatCard icon={<TrendingUp />} label="Your Wins" value={getWins()} />
-          <StatCard icon={<TrendingUp />} label="Win Rate" value={`${calculateWinRate()}%`} />
         </motion.div>
 
         {/* Create Room Modal */}
