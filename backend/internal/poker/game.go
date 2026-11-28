@@ -91,6 +91,14 @@ type Game struct {
 	Winners []Winner `json:"winners"`
 }
 
+func (g *Game) TotalPot() int64 {
+	var total int64
+	for _, p := range g.Players {
+		total += p.TotalBet
+	}
+	return total
+}
+
 func (g *Game) Clone() *Game {
 	next := *g
 	next.Players = make([]*Player, len(g.Players))

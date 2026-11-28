@@ -205,8 +205,13 @@ func TestGetPartialGameState(t *testing.T) {
 		{Suit: poker.Spades, Rank: poker.Jack},
 	}
 	
-	// Get partial state for player 1
+	game.Players[0].TotalBet = 20
+	game.Players[1].TotalBet = 20
+	game.Pots = []poker.Pot{{Amount: 30}}
 	state := GetPartialGameState(game, 1)
+	if state["pot"] != int64(40) {
+		t.Fatalf("public pot=%v; want 40 including the outstanding call", state["pot"])
+	}
 	
 	if state == nil {
 		t.Fatal("State should not be nil")

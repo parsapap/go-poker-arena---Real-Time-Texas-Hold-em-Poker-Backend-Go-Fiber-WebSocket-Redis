@@ -438,7 +438,7 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 	if err != nil {
 		return nil, err
 	}
-	dbGame := &models.Game{RoomID: roomID, Status: "active", Pot: game.Pots[0].Amount, Stage: string(game.Phase), Snapshot: snapshot}
+	dbGame := &models.Game{RoomID: roomID, Status: "active", Pot: game.TotalPot(), Stage: string(game.Phase), Snapshot: snapshot}
 	if err := m.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updateOne(tx.Model(room).Where("status = ?", "waiting").Update("status", "playing")); err != nil {
 			return err
@@ -482,11 +482,11 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 	potData, _ := json.Marshal(map[string]interface{}{
 		"type":        "potUpdate",
 		"room_id":     roomIDStr,
-		"pot":         game.Pots[0].Amount,
+		"pot":         game.TotalPot(),
 		"current_bet": game.CurrentBet,
 	})
 	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), potData)
-	fmt.Printf("[ROOM %d] Broadcast: potUpdate (pot=%d, current_bet=%d)\n", roomID, game.Pots[0].Amount, game.CurrentBet)
+	fmt.Printf("[ROOM %d] Broadcast: potUpdate (pot=%d, current_bet=%d)\n", roomID, game.TotalPot(), game.CurrentBet)
 
 	if game.Phase == poker.PhaseShowdown {
 		if err := m.finishGame(game, nil); err != nil {
@@ -547,7 +547,7 @@ func (m *Manager) ApplyAction(roomID, playerID uint, action string, amount int64
 		return nil, err
 	}
 	if err := updateOne(m.DB.Model(&models.Game{}).Where("id = ? AND status = ?", next.ID, "active").Updates(map[string]interface{}{
-		"snapshot": snapshot, "stage": string(next.Phase), "pot": next.Pots[0].Amount,
+		"snapshot": snapshot, "stage": string(next.Phase), "pot": next.TotalPot(),
 	})); err != nil {
 		return nil, err
 	}
@@ -711,14 +711,12 @@ func (m *Manager) ListLiveGames() []LiveGameInfo {
 
 	out := make([]LiveGameInfo, 0, len(m.games))
 	for roomID, g := range m.games {
-		var pot int64
-		for _, p := range g.Pots { pot += p.Amount }
 		out = append(out, LiveGameInfo{
 			RoomID:      roomID,
 			GameID:      g.ID,
 			Phase:       string(g.Phase),
 			PlayerCount: len(g.Players),
-			Pot:         pot,
+			Pot:         g.TotalPot(),
 			CurrentBet:  g.CurrentBet,
 		})
 	}

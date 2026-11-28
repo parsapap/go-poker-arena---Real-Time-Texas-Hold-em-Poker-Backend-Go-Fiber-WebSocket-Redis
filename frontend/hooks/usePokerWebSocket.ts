@@ -2,13 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { useGameStore } from '@/store/gameStore'
 import { getWebSocketUrl } from '@/lib/websocketUtils'
 import { cardsToStrings, type BackendCard } from '@/lib/cardUtils'
-import type { GamePhase, Player as ServerPlayer, Pot, WebSocketMessage } from '@/types/websocket'
+import type { GamePhase, Player as ServerPlayer, WebSocketMessage } from '@/types/websocket'
 import { logger } from '@/lib/logger'
 
 interface TableState {
   players: ServerPlayer[]
   community_cards?: BackendCard[]
-  pots: Pot[]
+  pot: number
   current_bet?: number
   phase: GamePhase
   current_position: number
@@ -95,14 +95,14 @@ export function usePokerWebSocket({
           if (isJoin && joined) break
           const state = (msg as WebSocketMessage & { game?: TableState }).game
           if (state) {
-            const { players, community_cards, pots, current_bet, phase, current_position } = state
+            const { players, community_cards, pot, current_bet, phase, current_position } = state
             if (isJoin) {
               const own = players.find(p => p.id === userIdRef.current)
               store.setHoleCards(cardsToStrings(own?.hole_cards ?? []))
             }
             setPlayers(players)
             store.setCommunityCards(cardsToStrings(community_cards ?? []))
-            store.setPot(pots.reduce((sum, p) => sum + p.amount, 0))
+            store.setPot(pot)
             store.setCurrentBet(current_bet ?? 0)
             store.setPhase(phase)
             store.setMyTurn(phase !== 'showdown' && phase !== 'finished' && players[current_position]?.id === userIdRef.current)
@@ -150,8 +150,8 @@ export function usePokerWebSocket({
           
           // Update game state from the game object
           if (actionGame) {
-            const { pots, current_bet, current_position, players, community_cards, phase }: TableState = actionGame
-            store.setPot(pots.reduce((sum, p) => sum + p.amount, 0))
+            const { pot, current_bet, current_position, players, community_cards, phase }: TableState = actionGame
+            store.setPot(pot)
             if (current_bet !== undefined) store.setCurrentBet(current_bet)
             // Update community cards if phase changed
             if (community_cards && community_cards.length > 0) {

@@ -145,6 +145,7 @@ func GetPartialGameState(game *poker.Game, forPlayerID uint) map[string]interfac
 		"community_cards":  game.CommunityCards,
 		"players":          players,
 		"pots":             game.Pots,
+		"pot":              game.TotalPot(),
 		"current_bet":      game.CurrentBet,
 		"min_raise":        game.MinRaise,
 		"current_position": game.CurrentPosition,
