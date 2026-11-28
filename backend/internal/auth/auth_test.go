@@ -178,29 +178,17 @@ func TestGetUser(t *testing.T) {
 	}
 }
 
-func TestUpdateUser(t *testing.T) {
+func TestLoginIPPreservesSettledBalance(t *testing.T) {
 	db := setupTestDB(t)
-	service := NewService(db)
-	
-	// Create test user
-	user, _ := service.Signup("testuser", "test@example.com", "password123")
-	
-	// Update user
-	user.Chips = 2000
-	user.Wins = 5
-	err := service.UpdateUser(user)
-	if err != nil {
-		t.Errorf("UpdateUser failed: %v", err)
-	}
-	
-	// Verify update
-	updated, _ := service.GetUser(user.ID)
-	if updated.Chips != 2000 {
-		t.Errorf("Expected 2000 chips, got %d", updated.Chips)
-	}
-	
-	if updated.Wins != 5 {
-		t.Errorf("Expected 5 wins, got %d", updated.Wins)
+	s := NewService(db)
+	u, err := s.Signup("testuser", "test@example.com", "password123")
+	if err != nil { t.Fatal(err) }
+	if err := db.Model(u).Update("chips", 2000).Error; err != nil { t.Fatal(err) }
+	if err := s.UpdateLastIP(u.ID, "127.0.0.1"); err != nil { t.Fatal(err) }
+	updated, err := s.GetUser(u.ID)
+	if err != nil { t.Fatal(err) }
+	if updated.Chips != 2000 || updated.LastIP != "127.0.0.1" {
+		t.Fatalf("chips=%d ip=%q", updated.Chips, updated.LastIP)
 	}
 }
 

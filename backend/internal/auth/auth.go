@@ -87,9 +87,8 @@ func (s *Service) GetUser(userID uint) (*models.User, error) {
 	return &user, nil
 }
 
-// UpdateUser updates user information
-func (s *Service) UpdateUser(user *models.User) error {
-	return s.DB.Save(user).Error
+func (s *Service) UpdateLastIP(userID uint, ip string) error {
+	return s.DB.Model(&models.User{}).Where("id = ?", userID).Update("last_ip", ip).Error
 }
 
 // BanUser bans a user
