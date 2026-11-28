@@ -244,18 +244,15 @@ func (m *Manager) joinRoom(roomID, userID uint) error {
 	ctx := context.Background()
 	key := fmt.Sprintf("room:%d:players", roomID)
 
+	if game := m.games[roomID]; game != nil {
+		if game.GetPlayer(userID) == nil {
+			return errors.New("you do not have a seat in this hand")
+		}
+		return nil
+	}
 	room, err := m.GetRoom(roomID)
 	if err != nil {
 		return err
-	}
-	if game := m.games[roomID]; game != nil {
-		if game.GetPlayer(userID) != nil {
-			seated, err := m.Redis.SIsMember(ctx, key, userID).Result()
-			if err != nil || seated {
-				return err
-			}
-		}
-		return errors.New("you do not have a seat in this hand")
 	}
 	if room.Status != "waiting" {
 		return errors.New("room is not waiting")
@@ -322,9 +319,22 @@ func (m *Manager) LeaveRoom(roomID, userID uint) error {
 }
 
 func (m *Manager) GetRoomPlayers(roomID uint) ([]uint, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if game := m.games[roomID]; game != nil {
+		players := make([]uint, len(game.Players))
+		for i, p := range game.Players {
+			players[i] = p.ID
+		}
+		return players, nil
+	}
+	return m.waitingPlayers(roomID)
+}
+
+func (m *Manager) waitingPlayers(roomID uint) ([]uint, error) {
 	ctx := context.Background()
 	key := fmt.Sprintf("room:%d:players", roomID)
-	
+
 	members, err := m.Redis.SMembers(ctx, key).Result()
 	if err != nil {
 		return nil, err
@@ -382,7 +392,7 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 		return nil, err
 	}
 
-	playerIDs, err := m.GetRoomPlayers(roomID)
+	playerIDs, err := m.waitingPlayers(roomID)
 	if err != nil {
 		return nil, err
 	}
@@ -746,10 +756,13 @@ func (m *Manager) ForceEndGame(roomID uint) error {
 	return m.finishGame(game, nil)
 }
 
-// KickPlayer removes a player from a room's membership set and broadcasts a
-// kick event. It does not forcibly end an in-progress hand; the player simply
-// won't be seated for the next one.
+// Active seats are part of the hand checkpoint, not the waiting list.
 func (m *Manager) KickPlayer(roomID, userID uint) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.games[roomID] != nil {
+		return errors.New("end the active hand before removing a seat")
+	}
 	ctx := context.Background()
 	key := fmt.Sprintf("room:%d:players", roomID)
 	removed, err := m.Redis.SRem(ctx, key, userID).Result()

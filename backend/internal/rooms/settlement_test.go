@@ -107,9 +107,21 @@ func TestRestoreHandContinuesWithSameDeckAndTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := m.games[id]
+	if err := m.Redis.Del(context.Background(), fmt.Sprintf("room:%d:players", id)).Err(); err != nil {
+		t.Fatal(err)
+	}
 	restored := NewManager(m.DB, m.Redis)
 	if err := restored.RestoreActiveGames(); err != nil {
 		t.Fatal(err)
+	}
+	if err := restored.JoinSocket(id, 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.JoinSocket(id, 999); err == nil {
+		t.Fatal("restored hand admitted an unseated account")
+	}
+	if ids, err := restored.GetRoomPlayers(id); err != nil || len(ids) != 2 {
+		t.Fatalf("restored seats: %v, %v", ids, err)
 	}
 	after := restored.games[id]
 	if !reflect.DeepEqual(before, after) {
