@@ -70,6 +70,34 @@ jobs:
           JWT_SECRET: ci-test-secret-key-1234567890
         run: go test -v -race -coverprofile=coverage.out ./...
 
+      - name: Play a two-player hand
+        working-directory: ./backend
+        env:
+          ENV: test
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: 5432
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: poker_test
+          REDIS_HOST: 127.0.0.1
+          REDIS_PORT: 6379
+          JWT_SECRET: ci-test-secret-key-1234567890
+          AUTO_MIGRATE: 'true'
+          PORT: 8080
+        run: |
+          go build -race -o "$RUNNER_TEMP/poker-server" ./cmd/server
+          "$RUNNER_TEMP/poker-server" > "$RUNNER_TEMP/poker-server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          if ! curl -fsS --retry 15 --retry-connrefused --retry-max-time 30 http://127.0.0.1:8080/readyz; then
+            cat "$RUNNER_TEMP/poker-server.log"
+            exit 1
+          fi
+          if ! go test -tags=integration -race -timeout 60s -v ./test/integration/...; then
+            cat "$RUNNER_TEMP/poker-server.log"
+            exit 1
+          fi
+
       - name: Upload coverage
         uses: codecov/codecov-action@v3
         with:

@@ -1,331 +1,208 @@
 //go:build integration
 
-// Package integration contains end-to-end tests that require a running server
-// at localhost:8080 plus a live Postgres and Redis. They are excluded from the
-// default `go test ./...` run and are enabled with the `integration` build tag:
-//
-//	go test -tags=integration ./test/integration/...
 package integration
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
-	"sync"
+	"os"
+	"strconv"
 	"testing"
 	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-const baseURL = "http://localhost:8080"
+type player struct {
+	ID    uint   `json:"id"`
+	Token string `json:"-"`
+}
 
-func registerOrLogin(username, email, password string) (uint, string, error) {
-	payload := map[string]string{"username": username, "email": email, "password": password}
-	body, _ := json.Marshal(payload)
+type event struct {
+	Type      string            `json:"type"`
+	PlayerID  uint              `json:"player_id"`
+	HoleCards []json.RawMessage `json:"hole_cards"`
+	Message   string            `json:"message"`
+	Data      json.RawMessage   `json:"data"`
+	Game      struct {
+		Phase   string `json:"phase"`
+		Pot     int64  `json:"pot"`
+		Players []struct {
+			ID        uint              `json:"id"`
+			HoleCards []json.RawMessage `json:"hole_cards"`
+		} `json:"players"`
+		CurrentPosition int `json:"current_position"`
+	} `json:"game"`
+	Winners []struct {
+		PlayerID uint  `json:"player_id"`
+		Amount   int64 `json:"amount"`
+	} `json:"winners"`
+}
 
-	resp, err := http.Post(baseURL+"/auth/signup", "application/json", bytes.NewBuffer(body))
-	if err != nil {
-		return 0, "", err
+func TestTwoPlayerHand(t *testing.T) {
+	baseURL := os.Getenv("POKER_TEST_URL")
+	if baseURL == "" {
+		baseURL = "http://127.0.0.1:8080"
 	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	var result map[string]interface{}
-	json.Unmarshal(respBody, &result)
-
-	if result["error"] != nil {
-		payload := map[string]string{"username": username, "password": password}
-		body, _ := json.Marshal(payload)
-		resp, err := http.Post(baseURL+"/auth/login", "application/json", bytes.NewBuffer(body))
+	client := &http.Client{Timeout: 5 * time.Second}
+	request := func(method, path, token string, payload, dst any, want int) {
+		t.Helper()
+		body, err := json.Marshal(payload)
 		if err != nil {
-			return 0, "", err
+			t.Fatal(err)
+		}
+		req, err := http.NewRequest(method, baseURL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
 		}
 		defer resp.Body.Close()
-		respBody, _ := io.ReadAll(resp.Body)
-		json.Unmarshal(respBody, &result)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: status %d, want %d", method, path, resp.StatusCode, want)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	if result["user"] == nil {
-		return 0, "", fmt.Errorf("auth failed: %s", string(respBody))
+	var players [2]player
+	for i := range players {
+		name := fmt.Sprintf("e2e_%x_%d", time.Now().UnixNano(), i)
+		var auth struct {
+			User  player
+			Token string
+		}
+		request(http.MethodPost, "/auth/signup", "", map[string]string{"username": name, "email": name + "@example.test", "password": "test-only-password"}, &auth, http.StatusCreated)
+		players[i] = player{ID: auth.User.ID, Token: auth.Token}
 	}
+	var room struct{ ID uint }
+	request(http.MethodPost, "/api/rooms", players[0].Token, map[string]any{"name": "Integration table", "max_players": 2, "small_blind": 10, "big_blind": 20}, &room, http.StatusCreated)
 
-	userID := uint(result["user"].(map[string]interface{})["id"].(float64))
-	token := result["token"].(string)
-	return userID, token, nil
-}
-
-func createRoom(token string) (uint, error) {
-	payload := map[string]interface{}{
-		"name":        fmt.Sprintf("TestRoom_%d", time.Now().Unix()),
-		"max_players": 6,
-		"small_blind": 10,
-		"big_blind":   20,
-	}
-	body, _ := json.Marshal(payload)
-
-	req, _ := http.NewRequest("POST", baseURL+"/api/rooms", bytes.NewBuffer(body))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+token)
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return 0, err
-	}
-	defer resp.Body.Close()
-
-	respBody, _ := io.ReadAll(resp.Body)
-	var result map[string]interface{}
-	json.Unmarshal(respBody, &result)
-
-	if result["id"] == nil {
-		return 0, fmt.Errorf("create room failed: %s", string(respBody))
-	}
-
-	return uint(result["id"].(float64)), nil
-}
-
-type WSMsg struct {
-	Type      string                 `json:"type"`
-	PlayerID  uint                   `json:"player_id"`
-	Message   string                 `json:"message"`
-	Game      map[string]interface{} `json:"game"`
-	Countdown int                    `json:"countdown"`
-}
-
-type TestPlayer struct {
-	ID       uint
-	Username string
-	Conn     *websocket.Conn
-	Messages []WSMsg
-	mu       sync.Mutex
-	done     chan struct{}
-}
-
-func (p *TestPlayer) StartReading(t *testing.T) {
-	p.done = make(chan struct{})
-	go func() {
+	read := func(conn *websocket.Conn, p player, want string) event {
+		t.Helper()
+		if err := conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
 		for {
-			select {
-			case <-p.done:
-				return
-			default:
-				_, data, err := p.Conn.ReadMessage()
-				if err != nil {
-					return
-				}
-				var msg WSMsg
-				if json.Unmarshal(data, &msg) == nil {
-					p.mu.Lock()
-					p.Messages = append(p.Messages, msg)
-					p.mu.Unlock()
-					t.Logf("[%s] %s", p.Username, msg.Type)
-					
-					// Respond to ping
-					if msg.Type == "ping" {
-						p.Conn.WriteJSON(map[string]string{"type": "pong"})
-					}
+			var msg event
+			if err := conn.ReadJSON(&msg); err != nil {
+				t.Fatalf("player %d waiting for %s: %v", p.ID, want, err)
+			}
+			if msg.Type == "error" {
+				t.Fatalf("player %d: %s %s", p.ID, msg.Message, msg.Data)
+			}
+			if len(msg.HoleCards) != 0 && msg.PlayerID != p.ID {
+				t.Fatal("received opponent's private deal")
+			}
+			for _, seat := range msg.Game.Players {
+				if seat.ID != p.ID && len(seat.HoleCards) != 0 {
+					t.Fatal("received opponent's private hand state")
 				}
 			}
-		}
-	}()
-}
-
-func (p *TestPlayer) Stop() {
-	close(p.done)
-	p.Conn.Close()
-}
-
-func (p *TestPlayer) GetMessages() []WSMsg {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return append([]WSMsg{}, p.Messages...)
-}
-
-func (p *TestPlayer) FindLastTurn() uint {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for i := len(p.Messages) - 1; i >= 0; i-- {
-		if p.Messages[i].Type == "playerTurn" {
-			return p.Messages[i].PlayerID
+			if msg.Type == want {
+				return msg
+			}
 		}
 	}
-	return 0
-}
-
-func (p *TestPlayer) HasError() (bool, string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for _, msg := range p.Messages {
-		if msg.Type == "error" {
-			return true, msg.Message
+	write := func(conn *websocket.Conn, body any) {
+		t.Helper()
+		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.WriteJSON(body); err != nil {
+			t.Fatal(err)
 		}
 	}
-	return false, ""
-}
-
-func TestGameTurnSwitching(t *testing.T) {
-	// Setup users
-	user1ID, token1, err := registerOrLogin("turn1", "turn1@test.com", "password123")
-	if err != nil {
-		t.Fatalf("User 1 setup failed: %v", err)
-	}
-	t.Logf("✓ User 1: ID=%d", user1ID)
-
-	user2ID, _, err := registerOrLogin("turn2", "turn2@test.com", "password123")
-	if err != nil {
-		t.Fatalf("User 2 setup failed: %v", err)
-	}
-	t.Logf("✓ User 2: ID=%d", user2ID)
-
-	// Create room
-	roomID, err := createRoom(token1)
-	if err != nil {
-		t.Fatalf("Room creation failed: %v", err)
-	}
-	t.Logf("✓ Room: ID=%d", roomID)
-
-	roomIDStr := fmt.Sprintf("%d", roomID)
-
-	// Connect player 1
-	u1 := url.URL{Scheme: "ws", Host: "localhost:8080", Path: "/ws",
-		RawQuery: fmt.Sprintf("user_id=%d&username=turn1&room_id=%s", user1ID, roomIDStr)}
-	conn1, _, err := websocket.DefaultDialer.Dial(u1.String(), nil)
-	if err != nil {
-		t.Fatalf("Player 1 WS failed: %v", err)
-	}
-	
-	player1 := &TestPlayer{ID: user1ID, Username: "turn1", Conn: conn1}
-	player1.StartReading(t)
-	defer player1.Stop()
-	t.Log("✓ Player 1 connected")
-
-	// Send join
-	conn1.WriteJSON(map[string]interface{}{"type": "join", "room_id": roomIDStr, "user_id": user1ID, "username": "turn1"})
-
-	time.Sleep(500 * time.Millisecond)
-
-	// Connect player 2
-	u2 := url.URL{Scheme: "ws", Host: "localhost:8080", Path: "/ws",
-		RawQuery: fmt.Sprintf("user_id=%d&username=turn2&room_id=%s", user2ID, roomIDStr)}
-	conn2, _, err := websocket.DefaultDialer.Dial(u2.String(), nil)
-	if err != nil {
-		t.Fatalf("Player 2 WS failed: %v", err)
-	}
-	
-	player2 := &TestPlayer{ID: user2ID, Username: "turn2", Conn: conn2}
-	player2.StartReading(t)
-	defer player2.Stop()
-	t.Log("✓ Player 2 connected")
-
-	// Send join
-	conn2.WriteJSON(map[string]interface{}{"type": "join", "room_id": roomIDStr, "user_id": user2ID, "username": "turn2"})
-
-	// Wait for game to start (3s countdown + buffer)
-	t.Log("Waiting for game to start...")
-	time.Sleep(5 * time.Second)
-
-	// Find who has the turn
-	currentTurnID := player1.FindLastTurn()
-	if currentTurnID == 0 {
-		currentTurnID = player2.FindLastTurn()
-	}
-
-	if currentTurnID == 0 {
-		t.Fatal("✗ No playerTurn message received - game may not have started")
-	}
-	t.Logf("✓ Current turn: player_id=%d", currentTurnID)
-
-	// Determine active player
-	var activePlayer, waitingPlayer *TestPlayer
-	if currentTurnID == user1ID {
-		activePlayer, waitingPlayer = player1, player2
-	} else {
-		activePlayer, waitingPlayer = player2, player1
-	}
-
-	t.Logf("Active: %s (ID=%d), Waiting: %s (ID=%d)", 
-		activePlayer.Username, activePlayer.ID, 
-		waitingPlayer.Username, waitingPlayer.ID)
-
-	// Clear message counts for tracking new messages
-	initialMsgCount1 := len(player1.GetMessages())
-	initialMsgCount2 := len(player2.GetMessages())
-
-	// Test: Active player calls
-	t.Log("\n--- Test 1: Active player CALL ---")
-	activePlayer.Conn.WriteJSON(map[string]interface{}{
-		"type":    "action",
-		"room_id": roomIDStr,
-		"user_id": activePlayer.ID,
-		"payload": map[string]interface{}{"action": "call", "amount": 0},
-	})
-
-	time.Sleep(1 * time.Second)
-
-	// Check for errors
-	if hasErr, errMsg := player1.HasError(); hasErr {
-		t.Errorf("✗ Player 1 error: %s", errMsg)
-	}
-	if hasErr, errMsg := player2.HasError(); hasErr {
-		t.Errorf("✗ Player 2 error: %s", errMsg)
-	}
-
-	// Check turn switched
-	newTurnID := player1.FindLastTurn()
-	if newTurnID == 0 {
-		newTurnID = player2.FindLastTurn()
-	}
-
-	if newTurnID == waitingPlayer.ID {
-		t.Logf("✓ Turn correctly switched to %s (ID=%d)", waitingPlayer.Username, newTurnID)
-	} else {
-		t.Errorf("✗ Turn not switched correctly. Expected %d, got %d", waitingPlayer.ID, newTurnID)
-	}
-
-	// Test: Waiting player checks
-	t.Log("\n--- Test 2: Waiting player CHECK ---")
-	waitingPlayer.Conn.WriteJSON(map[string]interface{}{
-		"type":    "action",
-		"room_id": roomIDStr,
-		"user_id": waitingPlayer.ID,
-		"payload": map[string]interface{}{"action": "check", "amount": 0},
-	})
-
-	time.Sleep(1 * time.Second)
-
-	// Check for errors after second action
-	msgs1 := player1.GetMessages()
-	msgs2 := player2.GetMessages()
-
-	hasPhaseChange := false
-	for i := initialMsgCount1; i < len(msgs1); i++ {
-		if msgs1[i].Type == "error" {
-			t.Errorf("✗ Error after check: %s", msgs1[i].Message)
+	join := func(p player) *websocket.Conn {
+		t.Helper()
+		u, err := url.Parse(baseURL)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if msgs1[i].Type == "phaseChange" || msgs1[i].Type == "phase_change" {
-			hasPhaseChange = true
+		if u.Scheme == "https" {
+			u.Scheme = "wss"
+		} else {
+			u.Scheme = "ws"
+		}
+		u.Path = "/ws"
+		u.RawQuery = url.Values{"room_id": {strconv.FormatUint(uint64(room.ID), 10)}}.Encode()
+		dialer := websocket.Dialer{HandshakeTimeout: 5 * time.Second}
+		conn, _, err := dialer.Dial(u.String(), http.Header{"Authorization": {"Bearer " + p.Token}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		write(conn, map[string]string{"type": "join"})
+		return conn
+	}
+	act := func(conn *websocket.Conn, action string) {
+		write(conn, map[string]any{"type": "action", "payload": map[string]string{"action": action}})
+	}
+
+	var sockets [2]*websocket.Conn
+	for i, p := range players {
+		sockets[i] = join(p)
+		read(sockets[i], p, "joined")
+	}
+	first := 0
+	for i, p := range players {
+		if msg := read(sockets[i], p, "deal"); len(msg.HoleCards) != 2 {
+			t.Fatal("missing private cards")
+		}
+		state := read(sockets[i], p, "gameState").Game
+		if state.Pot != 30 || state.Phase != "preflop" || len(state.Players) != 2 {
+			t.Fatalf("unexpected initial state: %+v", state)
+		}
+		if i == 0 && state.Players[state.CurrentPosition].ID != p.ID {
+			first = 1
 		}
 	}
-	for i := initialMsgCount2; i < len(msgs2); i++ {
-		if msgs2[i].Type == "error" {
-			t.Errorf("✗ Error after check: %s", msgs2[i].Message)
-		}
-		if msgs2[i].Type == "phaseChange" || msgs2[i].Type == "phase_change" {
-			hasPhaseChange = true
+	second := 1 - first
+	act(sockets[first], "call")
+	for i, p := range players {
+		state := read(sockets[i], p, "player_action").Game
+		if state.Pot != 40 || state.Phase != "preflop" || state.Players[state.CurrentPosition].ID != players[second].ID {
+			t.Fatalf("wrong state after call: %+v", state)
 		}
 	}
 
-	if hasPhaseChange {
-		t.Log("✓ Phase changed (betting round complete)")
+	sockets[second].Close()
+	sockets[second] = join(players[second])
+	restored := read(sockets[second], players[second], "joined").Game
+	if restored.Pot != 40 || len(restored.Players) != 2 || len(restored.Players[restored.CurrentPosition].HoleCards) != 2 {
+		t.Fatalf("incomplete reconnect state: %+v", restored)
 	}
-
-	// Summary
-	t.Log("\n=== Summary ===")
-	t.Logf("Player 1 total messages: %d", len(msgs1))
-	t.Logf("Player 2 total messages: %d", len(msgs2))
-	t.Log("✓ Game flow test complete")
+	act(sockets[second], "check")
+	for i, p := range players {
+		state := read(sockets[i], p, "player_action").Game
+		if state.Phase != "flop" || state.Pot != 40 {
+			t.Fatalf("wrong flop: %+v", state)
+		}
+	}
+	act(sockets[second], "fold")
+	for i, p := range players {
+		msg := read(sockets[i], p, "game_end")
+		if len(msg.Winners) != 1 || msg.Winners[0].PlayerID != players[first].ID || msg.Winners[0].Amount != 40 {
+			t.Fatalf("unexpected winners: %+v", msg.Winners)
+		}
+		var stats struct{ Chips int64 }
+		want := int64(980)
+		if i == first {
+			want = 1020
+		}
+		request(http.MethodGet, fmt.Sprintf("/api/users/%d/stats", p.ID), p.Token, nil, &stats, http.StatusOK)
+		if stats.Chips != want {
+			t.Fatalf("player %d chips=%d, want %d", p.ID, stats.Chips, want)
+		}
+	}
 }
