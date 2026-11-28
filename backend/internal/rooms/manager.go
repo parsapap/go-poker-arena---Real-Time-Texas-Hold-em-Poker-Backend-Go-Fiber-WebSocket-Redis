@@ -377,7 +377,7 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 			"player_id":       player.ID,
 			"hole_cards":      player.HoleCards,
 		})
-		m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), dealData)
+		m.Redis.Publish(ctx, fmt.Sprintf("deal:%d:%d", roomID, player.ID), dealData)
 		fmt.Printf("[ROOM %d] Sent deal to player %d with %d cards\n", roomID, player.ID, len(player.HoleCards))
 	}
 

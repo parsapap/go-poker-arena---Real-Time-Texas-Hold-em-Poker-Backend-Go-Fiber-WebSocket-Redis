@@ -3,6 +3,7 @@ package websocket
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"github.com/redis/go-redis/v9"
 )
@@ -35,28 +36,22 @@ func (h *Hub) Run() {
 // tears down its Redis subscription and returns so the process can shut down
 // cleanly.
 func (h *Hub) RunContext(ctx context.Context) {
-	// Subscribe to room-specific channels using pattern subscription
-	pubsub := h.Redis.PSubscribe(ctx, "room:*")
+	pubsub := h.Redis.PSubscribe(ctx, "room:*", "deal:*:*")
 	defer pubsub.Close()
-
-	// Handle Redis messages from room channels (game events from RoomManager)
-	go func() {
-		for msg := range pubsub.Channel() {
-			var message Message
-			if err := json.Unmarshal([]byte(msg.Payload), &message); err != nil {
-				log.Printf("error unmarshaling redis message: %v", err)
-				continue
-			}
-			log.Printf("[HUB] Received Redis message type=%s room=%s", message.Type, message.RoomID)
-			h.broadcastToRoom(&message)
-		}
-	}()
+	events := pubsub.Channel()
 
 	for {
 		select {
 		case <-ctx.Done():
 			log.Printf("[HUB] Shutting down hub event loop")
 			return
+
+		case event, ok := <-events:
+			if !ok {
+				events = nil
+				continue
+			}
+			h.routeEvent(event)
 
 		case client := <-h.Register:
 			h.Clients[client] = true
@@ -86,12 +81,25 @@ func (h *Hub) RunContext(ctx context.Context) {
 		case message := <-h.Broadcast:
 			// Only broadcast locally - Redis pub/sub is for multi-server scaling
 			// Using both causes duplicate messages
-			h.broadcastToRoom(message)
+			h.deliver(message, 0)
 		}
 	}
 }
 
-func (h *Hub) broadcastToRoom(message *Message) {
+func (h *Hub) routeEvent(event *redis.Message) {
+	var message Message
+	if err := json.Unmarshal([]byte(event.Payload), &message); err != nil {
+		log.Printf("error unmarshaling redis message: %v", err)
+		return
+	}
+	if message.Type == "deal" && message.PlayerID != 0 && event.Channel == fmt.Sprintf("deal:%s:%d", message.RoomID, message.PlayerID) {
+		h.deliver(&message, message.PlayerID)
+	} else if event.Channel == "room:"+message.RoomID && message.HoleCards == nil {
+		h.deliver(&message, 0)
+	}
+}
+
+func (h *Hub) deliver(message *Message, recipient uint) {
 	if message.RoomID == "" {
 		return
 	}
@@ -104,11 +112,14 @@ func (h *Hub) broadcastToRoom(message *Message) {
 
 	if room, ok := h.Rooms[message.RoomID]; ok {
 		for client := range room {
+			if recipient != 0 && client.UserID != recipient {
+				continue
+			}
 			select {
 			case client.Send <- data:
 			default:
-				close(client.Send)
-				delete(h.Clients, client)
+				// ReadPump can still send replies. Only Unregister closes Send.
+				client.Conn.Close()
 				delete(room, client)
 			}
 		}

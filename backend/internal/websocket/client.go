@@ -208,7 +208,11 @@ func (c *Client) ReadPump() {
 						},
 					}
 					if data, err := json.Marshal(errorMsg); err == nil {
-						c.Send <- data
+						select {
+						case c.Send <- data:
+						default:
+							return
+						}
 					}
 				}
 			} else {
@@ -217,18 +221,10 @@ func (c *Client) ReadPump() {
 			continue
 		}
 
-		// Only broadcast chat and other messages that need to be shared
-		if msg.Type == "chat" {
-			msg.RoomID = c.RoomID // Ensure room ID is set for chat messages
-			c.Hub.Broadcast <- &msg
-			continue
+		// Game events originate on the server, not on client connections.
+		if msg.Type == "chat" || msg.Type == "leave" {
+			c.Hub.Broadcast <- &Message{Type: msg.Type, RoomID: c.RoomID, UserID: c.UserID, Username: c.Username, Payload: msg.Payload}
 		}
-
-		// For any other message types, broadcast to room
-		if msg.RoomID == "" {
-			msg.RoomID = c.RoomID
-		}
-		c.Hub.Broadcast <- &msg
 	}
 }
 

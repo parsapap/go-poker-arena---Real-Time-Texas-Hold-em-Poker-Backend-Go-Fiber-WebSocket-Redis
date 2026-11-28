@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"encoding/json"
 	"testing"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
@@ -51,6 +52,33 @@ func TestNewHub(t *testing.T) {
 
 	if hub.Redis == nil {
 		t.Error("Redis client should not be nil")
+	}
+}
+
+func TestDealOnlyReachesOwnerInRoom(t *testing.T) {
+	h := NewHub(nil)
+	owner := &Client{UserID: 1, Send: make(chan []byte, 8)}
+	opponent := &Client{UserID: 2, Send: make(chan []byte, 8)}
+	otherRoom := &Client{UserID: 1, Send: make(chan []byte, 8)}
+	h.Rooms["7"] = map[*Client]bool{owner: true, opponent: true}
+	h.Rooms["8"] = map[*Client]bool{otherRoom: true}
+
+	deal := `{"type":"deal","room_id":"7","player_id":1,"hole_cards":["As","Kh"]}`
+	for _, channel := range []string{"room:7", "deal:7:2", "deal:8:1", "deal:7:1"} {
+		h.routeEvent(&redis.Message{Channel: channel, Payload: deal})
+	}
+	h.routeEvent(&redis.Message{Channel: "room:7", Payload: `{"type":"playerTurn","room_id":"7","player_id":1}`})
+
+	for c, want := range map[*Client][]string{owner: {"deal", "playerTurn"}, opponent: {"playerTurn"}, otherRoom: {}} {
+		if n := len(c.Send); n != len(want) {
+			t.Fatalf("user %d received %d frames, want %v", c.UserID, n, want)
+		}
+		for _, typ := range want {
+			var got Message
+			if err := json.Unmarshal(<-c.Send, &got); err != nil || got.Type != typ || (got.HoleCards != nil) != (typ == "deal") {
+				t.Fatalf("user %d: got %+v, err %v; want %s", c.UserID, got, err, typ)
+			}
+		}
 	}
 }
 
