@@ -165,10 +165,8 @@ func TestValidateCallAmount(t *testing.T) {
 	game.Players[0].Bet = 0
 	game.Players[0].Chips = 50
 	
-	// Test insufficient chips to call
-	err := v.ValidateAction(1, poker.ActionCall, 0, game)
-	if err == nil {
-		t.Error("Should fail for insufficient chips to call")
+	if err := v.ValidateAction(1, poker.ActionCall, 0, game); err != nil {
+		t.Fatalf("short stack can call all-in: %v", err)
 	}
 }
 
@@ -268,6 +266,9 @@ func TestGetPartialGameStateShowdown(t *testing.T) {
 	if players[1]["hole_cards"] == nil {
 		t.Error("Should see opponent's cards during showdown")
 	}
+	game.Players[1].Folded = true
+	players = GetPartialGameState(game, 0)["players"].([]map[string]interface{})
+	if players[1]["hole_cards"] != nil { t.Fatal("public showdown exposed a folded hand") }
 }
 
 // Helper function to create test game

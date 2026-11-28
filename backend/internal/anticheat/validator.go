@@ -92,11 +92,6 @@ func (v *Validator) ValidateAction(playerID uint, action poker.Action, amount in
 		if amount > player.Chips {
 			return errors.New("insufficient chips")
 		}
-	case poker.ActionCall:
-		callAmount := game.CurrentBet - player.Bet
-		if callAmount > player.Chips {
-			return errors.New("insufficient chips to call")
-		}
 	case poker.ActionCheck:
 		if player.Bet < game.CurrentBet {
 			return errors.New("cannot check - must call or raise")
@@ -133,7 +128,7 @@ func GetPartialGameState(game *poker.Game, forPlayerID uint) map[string]interfac
 		}
 		
 		// Only show hole cards to the player themselves or during showdown
-		if p.ID == forPlayerID || game.Phase == poker.PhaseShowdown {
+		if p.ID == forPlayerID || (game.Phase == poker.PhaseShowdown && !p.Folded) {
 			player["hole_cards"] = p.HoleCards
 		} else {
 			// Show card count but not actual cards

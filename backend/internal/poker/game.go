@@ -9,13 +9,13 @@ import (
 type GamePhase string
 
 const (
-	PhaseWaiting   GamePhase = "waiting"
-	PhasePreFlop   GamePhase = "preflop"
-	PhaseFlop      GamePhase = "flop"
-	PhaseTurn      GamePhase = "turn"
-	PhaseRiver     GamePhase = "river"
-	PhaseShowdown  GamePhase = "showdown"
-	PhaseFinished  GamePhase = "finished"
+	PhaseWaiting  GamePhase = "waiting"
+	PhasePreFlop  GamePhase = "preflop"
+	PhaseFlop     GamePhase = "flop"
+	PhaseTurn     GamePhase = "turn"
+	PhaseRiver    GamePhase = "river"
+	PhaseShowdown GamePhase = "showdown"
+	PhaseFinished GamePhase = "finished"
 )
 
 type Action string
@@ -29,21 +29,29 @@ const (
 )
 
 type Player struct {
-	ID          uint   `json:"id"`
-	Username    string `json:"username"`
-	Chips       int64  `json:"chips"`
-	Bet         int64  `json:"bet"`
-	TotalBet    int64  `json:"total_bet"`
-	Position    int    `json:"position"`
-	HoleCards   []Card `json:"hole_cards,omitempty"`
-	Folded      bool   `json:"folded"`
-	AllIn       bool   `json:"all_in"`
-	Active      bool   `json:"active"`
+	ID        uint   `json:"id"`
+	Username  string `json:"username"`
+	Chips     int64  `json:"chips"`
+	Bet       int64  `json:"bet"`
+	TotalBet  int64  `json:"total_bet"`
+	Position  int    `json:"position"`
+	HoleCards []Card `json:"hole_cards,omitempty"`
+	Folded    bool   `json:"folded"`
+	AllIn     bool   `json:"all_in"`
+	Active    bool   `json:"active"`
+	acted     bool
+}
+
+func (p *Player) commitChips(amount int64) {
+	p.Bet += amount
+	p.TotalBet += amount
+	p.Chips -= amount
+	p.AllIn = p.Chips == 0
 }
 
 type Pot struct {
-	Amount  int64    `json:"amount"`
-	Players []uint   `json:"players"`
+	Amount  int64  `json:"amount"`
+	Players []uint `json:"players"`
 }
 
 // Winner records the authoritative result of a showdown (or a win by fold)
@@ -51,34 +59,34 @@ type Pot struct {
 // downstream consumers (history, broadcasting) use the same numbers that were
 // actually credited to player stacks, rather than recomputing them.
 type Winner struct {
-	PlayerID uint     `json:"player_id"`
-	Username string   `json:"username"`
-	Amount   int64    `json:"amount"`     // chips actually awarded to this player
-	HandRank string   `json:"hand_rank"`  // empty when the player won by fold
-	BestFive []Card   `json:"best_five"`  // best 5-card hand, empty on win by fold
+	PlayerID uint   `json:"player_id"`
+	Username string `json:"username"`
+	Amount   int64  `json:"amount"`    // chips actually awarded to this player
+	HandRank string `json:"hand_rank"` // empty when the player won by fold
+	BestFive []Card `json:"best_five"` // best 5-card hand, empty on win by fold
 }
 
 type Game struct {
-	ID                    uint        `json:"id"`
-	RoomID                uint        `json:"room_id"`
-	Phase                 GamePhase   `json:"phase"`
-	Deck                  *Deck       `json:"-"`
-	CommunityCards        []Card      `json:"community_cards"`
-	Players               []*Player   `json:"players"`
-	Pots                  []Pot       `json:"pots"`
-	CurrentBet            int64       `json:"current_bet"`
-	MinRaise              int64       `json:"min_raise"`
-	SmallBlind            int64       `json:"small_blind"`
-	BigBlind              int64       `json:"big_blind"`
-	DealerPosition        int         `json:"dealer_position"`
-	CurrentPosition       int         `json:"current_position"`
-	LastRaiseAmount       int64       `json:"last_raise_amount"`
-	LastAggressorPosition int         `json:"last_aggressor_position"` // Position of last raiser/bettor
-	ActionsThisRound      int         `json:"actions_this_round"`      // Count of actions in current betting round
+	ID                    uint      `json:"id"`
+	RoomID                uint      `json:"room_id"`
+	Phase                 GamePhase `json:"phase"`
+	Deck                  *Deck     `json:"-"`
+	CommunityCards        []Card    `json:"community_cards"`
+	Players               []*Player `json:"players"`
+	Pots                  []Pot     `json:"pots"`
+	CurrentBet            int64     `json:"current_bet"`
+	MinRaise              int64     `json:"min_raise"`
+	SmallBlind            int64     `json:"small_blind"`
+	BigBlind              int64     `json:"big_blind"`
+	DealerPosition        int       `json:"dealer_position"`
+	CurrentPosition       int       `json:"current_position"`
+	LastRaiseAmount       int64     `json:"last_raise_amount"`
+	LastAggressorPosition int       `json:"last_aggressor_position"` // Position of last raiser/bettor
+	ActionsThisRound      int       `json:"actions_this_round"`      // Count of actions in current betting round
 	// Winners holds the authoritative payout result, set by Showdown() or
 	// AwardToLastPlayer(). EndRound/broadcasting should read this instead of
 	// recomputing winners independently.
-	Winners               []Winner    `json:"winners"`
+	Winners []Winner `json:"winners"`
 }
 
 func NewGame(roomID uint, players []*Player, smallBlind, bigBlind int64) *Game {
@@ -99,6 +107,15 @@ func (g *Game) Start() error {
 		return errors.New("need at least 2 players to start")
 	}
 
+	if g.Phase != PhaseWaiting {
+		return errors.New("hand already started")
+	}
+	for _, p := range g.Players {
+		if p.Chips <= 0 {
+			return errors.New("all seated players need chips")
+		}
+	}
+
 	g.Deck = NewDeck()
 	g.Deck.Shuffle()
 	g.Phase = PhasePreFlop
@@ -107,17 +124,14 @@ func (g *Game) Start() error {
 
 	// Post blinds
 	sbPos := (g.DealerPosition + 1) % len(g.Players)
-	bbPos := (g.DealerPosition + 2) % len(g.Players)
-
-	g.Players[sbPos].Bet = g.SmallBlind
-	g.Players[sbPos].TotalBet = g.SmallBlind
-	g.Players[sbPos].Chips -= g.SmallBlind
-
-	g.Players[bbPos].Bet = g.BigBlind
-	g.Players[bbPos].TotalBet = g.BigBlind
-	g.Players[bbPos].Chips -= g.BigBlind
-
-	g.Pots[0].Amount = g.SmallBlind + g.BigBlind
+	if len(g.Players) == 2 {
+		sbPos = g.DealerPosition
+	}
+	bbPos := (sbPos + 1) % len(g.Players)
+	sb, bb := g.Players[sbPos], g.Players[bbPos]
+	sb.commitChips(min(sb.Chips, g.SmallBlind))
+	bb.commitChips(min(bb.Chips, g.BigBlind))
+	g.Pots[0].Amount = sb.Bet + bb.Bet
 
 	// Deal hole cards
 	for _, player := range g.Players {
@@ -128,9 +142,11 @@ func (g *Game) Start() error {
 	}
 
 	// Preflop: action starts after BB, BB is the last aggressor (posted blind)
-	g.CurrentPosition = (bbPos + 1) % len(g.Players)
-	g.LastAggressorPosition = bbPos // BB is considered the aggressor preflop
-	g.ActionsThisRound = 0
+	g.CurrentPosition = bbPos
+	g.LastAggressorPosition = bbPos
+	if !g.moveToNextPlayer() {
+		return g.advance()
+	}
 	return nil
 }
 
@@ -162,24 +178,12 @@ func (g *Game) NextPhase() error {
 	g.MinRaise = g.BigBlind
 	g.ActionsThisRound = 0
 
-	// Reset player bets for new round
 	for _, player := range g.Players {
-		player.Bet = 0
+		player.acted = false
 	}
+	g.CurrentPosition = g.DealerPosition
+	g.moveToNextPlayer()
 
-	// Set position to first active player after dealer
-	// Post-flop, action starts with first active player left of dealer
-	g.CurrentPosition = (g.DealerPosition + 1) % len(g.Players)
-	
-	// Find first active (non-folded, non-all-in) player
-	for i := 0; i < len(g.Players); i++ {
-		player := g.Players[g.CurrentPosition]
-		if !player.Folded && !player.AllIn {
-			break
-		}
-		g.CurrentPosition = (g.CurrentPosition + 1) % len(g.Players)
-	}
-	
 	// No aggressor yet in new betting round (no one has bet/raised)
 	g.LastAggressorPosition = -1
 
@@ -187,6 +191,9 @@ func (g *Game) NextPhase() error {
 }
 
 func (g *Game) ProcessAction(playerID uint, action Action, amount int64) error {
+	if g.Phase == PhaseWaiting || g.Phase == PhaseFinished || g.Phase == PhaseShowdown {
+		return errors.New("no betting in this phase")
+	}
 	player := g.getPlayer(playerID)
 	if player == nil {
 		return errors.New("player not found")
@@ -211,58 +218,44 @@ func (g *Game) ProcessAction(playerID uint, action Action, amount int64) error {
 		}
 
 	case ActionCall:
-		callAmount := g.CurrentBet - player.Bet
-		if callAmount > player.Chips {
-			callAmount = player.Chips
-			player.AllIn = true
-		}
-		player.Chips -= callAmount
-		player.Bet += callAmount
-		player.TotalBet += callAmount
+		player.commitChips(min(g.CurrentBet-player.Bet, player.Chips))
 
-	case ActionRaise:
-		if amount < g.MinRaise {
+	case ActionRaise, ActionAllIn:
+		toCall := g.CurrentBet - player.Bet
+		if action == ActionAllIn {
+			amount = player.Chips - toCall
+		} else if amount < g.MinRaise {
 			return fmt.Errorf("raise must be at least %d", g.MinRaise)
 		}
-		totalAmount := g.CurrentBet - player.Bet + amount
-		if totalAmount > player.Chips {
+		if amount > player.Chips-toCall {
 			return errors.New("insufficient chips")
 		}
-		player.Chips -= totalAmount
-		player.Bet += totalAmount
-		player.TotalBet += totalAmount
-		g.LastRaiseAmount = amount
-		g.CurrentBet = player.Bet
-		g.MinRaise = amount
-		g.LastAggressorPosition = g.CurrentPosition // Raiser becomes aggressor
-		// A raise reopens the betting: every other active player must get a
-		// chance to respond. Reset the action counter to 0 here; the
-		// g.ActionsThisRound++ after the switch then counts the raiser as the
-		// first action of this new sub-round.
-		g.ActionsThisRound = 0
-
-	case ActionAllIn:
-		allInAmount := player.Chips
-		player.Chips = 0
-		player.Bet += allInAmount
-		player.TotalBet += allInAmount
-		player.AllIn = true
-		if player.Bet > g.CurrentBet {
-			g.LastRaiseAmount = player.Bet - g.CurrentBet
-			g.CurrentBet = player.Bet
-			g.MinRaise = g.LastRaiseAmount
-			g.LastAggressorPosition = g.CurrentPosition // All-in raise becomes aggressor
-			// An all-in that exceeds the current bet is a raise, so it also
-			// reopens the betting round for the remaining players.
-			g.ActionsThisRound = 0
+		if amount > 0 && (g.playersCanAct() < 2 || (player.acted && toCall < g.MinRaise)) {
+			return errors.New("betting is not open for a raise")
 		}
+		player.commitChips(toCall + amount)
+		if amount > 0 {
+			g.CurrentBet = player.Bet
+			if amount >= g.MinRaise {
+				g.MinRaise = amount
+				g.LastRaiseAmount = amount
+				g.LastAggressorPosition = g.CurrentPosition
+				for _, p := range g.Players {
+					p.acted = false
+				}
+				g.ActionsThisRound = 0
+			}
+		}
+	default:
+		return errors.New("unknown poker action")
 	}
 
+	player.acted = true
 	g.ActionsThisRound++
-	g.moveToNextPlayer()
-
-	// Check if betting round is complete
-	if g.isBettingRoundComplete() {
+	if g.playersInHand() == 1 {
+		return g.AwardToLastPlayer()
+	}
+	if !g.moveToNextPlayer() {
 		return g.advance()
 	}
 
@@ -388,8 +381,9 @@ func (g *Game) rebuildPots() {
 }
 
 func (g *Game) Showdown() error {
-	g.Winners = make([]Winner, 0)
-
+	if g.Phase != PhaseShowdown || len(g.Winners) != 0 {
+		return errors.New("hand is not awaiting showdown")
+	}
 	activePlayers := make([]*Player, 0)
 	for _, player := range g.Players {
 		if !player.Folded {
@@ -398,19 +392,7 @@ func (g *Game) Showdown() error {
 	}
 
 	if len(activePlayers) == 1 {
-		// Only one player left, they win all pots.
-		winner := activePlayers[0]
-		total := int64(0)
-		for _, pot := range g.Pots {
-			total += pot.Amount
-		}
-		winner.Chips += total
-		g.Winners = append(g.Winners, Winner{
-			PlayerID: winner.ID,
-			Username: winner.Username,
-			Amount:   total,
-		})
-		return nil
+		return g.AwardToLastPlayer()
 	}
 
 	// Evaluate hands once per player.
@@ -490,11 +472,9 @@ func (g *Game) Showdown() error {
 // authoritative win-by-fold path; callers should use it instead of crediting
 // chips manually so that Winners stays consistent with player stacks.
 func (g *Game) AwardToLastPlayer() error {
-	g.Winners = make([]Winner, 0)
-
-	// Fold any outstanding per-round bets into the pot structure first.
-	g.collectBets()
-
+	if g.Phase == PhaseFinished || len(g.Winners) != 0 {
+		return errors.New("pot already awarded")
+	}
 	var last *Player
 	count := 0
 	for _, p := range g.Players {
@@ -507,7 +487,7 @@ func (g *Game) AwardToLastPlayer() error {
 	if count != 1 || last == nil {
 		return errors.New("AwardToLastPlayer requires exactly one remaining player")
 	}
-
+	g.collectBets()
 	total := int64(0)
 	for _, pot := range g.Pots {
 		total += pot.Amount
@@ -529,51 +509,23 @@ func (g *Game) AwardToLastPlayer() error {
 // CurrentPosition unchanged and returns false, so the caller can detect the
 // terminal state instead of spinning on an inconsistent position.
 func (g *Game) moveToNextPlayer() bool {
+	canBet := g.playersCanAct() >= 2
+	if !canBet {
+		// A short blind cannot force an uncontested side bet.
+		g.CurrentBet = 0
+		for _, p := range g.Players {
+			g.CurrentBet = max(g.CurrentBet, p.Bet)
+		}
+	}
 	for i := 0; i < len(g.Players); i++ {
 		next := (g.CurrentPosition + 1 + i) % len(g.Players)
-		player := g.Players[next]
-		if !player.Folded && !player.AllIn {
+		p := g.Players[next]
+		if !p.Folded && !p.AllIn && (p.Bet < g.CurrentBet || (canBet && !p.acted)) {
 			g.CurrentPosition = next
 			return true
 		}
 	}
-	// No actionable player remains; keep CurrentPosition as-is. The betting
-	// round is necessarily complete in this case.
 	return false
-}
-
-func (g *Game) isBettingRoundComplete() bool {
-	// Count active players (not folded, not all-in)
-	activePlayers := 0
-	for _, player := range g.Players {
-		if !player.Folded && !player.AllIn {
-			activePlayers++
-		}
-	}
-
-	// If only one or zero active players, round is complete
-	if activePlayers <= 1 {
-		return true
-	}
-
-	// Check if all active players have matched the current bet
-	allMatched := true
-	for _, player := range g.Players {
-		if !player.Folded && !player.AllIn {
-			if player.Bet != g.CurrentBet {
-				allMatched = false
-				break
-			}
-		}
-	}
-
-	if !allMatched {
-		return false
-	}
-
-	// All players have matched the current bet.
-	// Round is complete when everyone has had a chance to act.
-	return g.ActionsThisRound >= activePlayers
 }
 
 func (g *Game) GetPlayer(playerID uint) *Player {

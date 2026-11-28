@@ -243,11 +243,10 @@ func (s *Service) ListRooms(f RoomFilter, p Pagination) (*RoomListResult, error)
 	infos := make([]RoomInfo, 0, len(roomRows))
 	for _, r := range roomRows {
 		players, _ := s.Rooms.GetRoomPlayers(r.ID)
-		_, hasGame := s.Rooms.GetGame(r.ID)
 		infos = append(infos, RoomInfo{
 			Room:        r,
 			PlayerCount: len(players),
-			HasLiveGame: hasGame == nil,
+			HasLiveGame: s.Rooms.HasGame(r.ID),
 		})
 	}
 

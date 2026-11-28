@@ -16,6 +16,108 @@ func newTestPlayers(n int, chips int64) []*Player {
 	return players
 }
 
+func startHand(t *testing.T, chips ...int64) *Game {
+	t.Helper()
+	players := newTestPlayers(len(chips), 0)
+	for i := range chips {
+		players[i].Chips = chips[i]
+	}
+	g := NewGame(1, players, 10, 20)
+	if err := g.Start(); err != nil {
+		t.Fatal(err)
+	}
+	return g
+}
+
+func act(t *testing.T, g *Game, pos int, a Action, amount int64) {
+	t.Helper()
+	if g.CurrentPosition != pos {
+		t.Fatalf("position %d, want %d", g.CurrentPosition, pos)
+	}
+	if err := g.ProcessAction(g.Players[pos].ID, a, amount); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRiverFoldPaysOnce(t *testing.T) {
+	g := startHand(t, 1000, 1000)
+	act(t, g, 0, ActionCall, 0)
+	act(t, g, 1, ActionCheck, 0)
+	for _, street := range []GamePhase{PhaseFlop, PhaseTurn} {
+		if g.Phase != street {
+			t.Fatal(g.Phase)
+		}
+		act(t, g, 1, ActionCheck, 0)
+		act(t, g, 0, ActionCheck, 0)
+	}
+	act(t, g, 1, ActionRaise, 20)
+	act(t, g, 0, ActionFold, 0)
+	if g.Phase != PhaseFinished || len(g.Winners) != 1 || g.Winners[0].Amount != 60 {
+		t.Fatalf("%s: %+v", g.Phase, g.Winners)
+	}
+	if g.AwardToLastPlayer() == nil || g.ProcessAction(g.Players[1].ID, ActionCheck, 0) == nil {
+		t.Fatal("accepted extra action or payout")
+	}
+	if g.Players[0].Chips != 980 || g.Players[1].Chips != 1020 {
+		t.Fatal("river fold changed total chips")
+	}
+}
+
+func TestOutstandingDecisions(t *testing.T) {
+	g := startHand(t, 1000, 1000, 1000)
+	if err := g.ProcessAction(g.Players[0].ID, Action("invalid"), 0); err == nil {
+		t.Fatal("unknown action accepted")
+	}
+	act(t, g, 0, ActionFold, 0)
+	act(t, g, 1, ActionCall, 0)
+	if g.Phase != PhasePreFlop {
+		t.Fatal("big blind lost option")
+	}
+	act(t, g, 2, ActionRaise, 20)
+
+	g = startHand(t, 1000, 1000)
+	act(t, g, 0, ActionAllIn, 0)
+	if g.Phase != PhasePreFlop {
+		t.Fatal("opponent cannot answer all-in")
+	}
+	act(t, g, 1, ActionCall, 0)
+	if !g.Players[1].AllIn || g.Phase != PhaseShowdown || len(g.CommunityCards) != 5 || g.Players[0].Chips+g.Players[1].Chips != 2000 {
+		t.Fatal("all-in runout or payout incorrect")
+	}
+}
+
+func TestShortBlinds(t *testing.T) {
+	g := startHand(t, 100, 15)
+	if g.Phase != PhasePreFlop || g.Players[1].Chips != 0 || !g.Players[1].AllIn || g.CurrentBet != 15 || g.Pots[0].Amount != 25 {
+		t.Fatalf("wrong short blind: %+v", g)
+	}
+	act(t, g, 0, ActionCall, 0)
+	if g.Phase != PhaseShowdown || g.Players[0].TotalBet != 15 {
+		t.Fatal("short blind required uncontested side bet")
+	}
+	g = startHand(t, 5, 5)
+	if g.Phase != PhaseShowdown || g.Players[0].Chips+g.Players[1].Chips != 10 {
+		t.Fatal("blind-only hand did not settle")
+	}
+}
+
+func TestShortAllInDoesNotReopenRaise(t *testing.T) {
+	g := startHand(t, 100, 25, 100)
+	act(t, g, 0, ActionCall, 0)
+	act(t, g, 1, ActionAllIn, 0)
+	if g.MinRaise != 20 {
+		t.Fatal("short all-in reduced minimum raise")
+	}
+	act(t, g, 2, ActionCall, 0)
+	if err := g.ProcessAction(g.Players[0].ID, ActionRaise, 20); err == nil {
+		t.Fatal("short all-in reopened prior caller")
+	}
+	act(t, g, 0, ActionCall, 0)
+	if g.Phase != PhaseFlop {
+		t.Fatal(g.Phase)
+	}
+}
+
 // TestReRaiseReopensRound verifies that a re-raise resets ActionsThisRound so
 // that every other active player gets another chance to act before the
 // betting round is considered complete.

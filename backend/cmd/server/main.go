@@ -448,30 +448,20 @@ func setupAPIRoutes(api fiber.Router, roomManager *rooms.Manager, historyService
 			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
 		}
 
-		game, err := roomManager.GetGame(uint(roomID))
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+		var gameID uint
+		var phase poker.GamePhase
+		state, err := roomManager.ApplyAction(uint(roomID), playerID, req.Action, req.Amount, func(g *poker.Game) error {
+			gameID, phase = g.ID, g.Phase
+			if err := anticheatValidator.ValidateAction(playerID, poker.Action(req.Action), req.Amount, g); err != nil {
+				return fiber.NewError(fiber.StatusBadRequest, err.Error())
+			}
+			return nil
+		})
+		if err != nil { return err }
+		if err := historyService.SaveAction(gameID, playerID, req.Action, req.Amount, string(phase), req.Latency); err != nil {
+			logger.Error().Err(err).Uint("game_id", gameID).Msg("Failed to record action")
 		}
-
-		pokerGame, ok := game.(*poker.Game)
-		if !ok {
-			return c.Status(500).JSON(fiber.Map{"error": "Invalid game type"})
-		}
-
-		if err := anticheatValidator.ValidateAction(playerID, poker.Action(req.Action), req.Amount, pokerGame); err != nil {
-			logger.Warn().Uint("player_id", playerID).Str("action", req.Action).Msg("Action validation failed")
-			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
-		}
-
-		historyService.SaveAction(pokerGame.ID, playerID, req.Action, req.Amount, string(pokerGame.Phase), req.Latency)
-
-		err = roomManager.ProcessAction(uint(roomID), playerID, req.Action, req.Amount)
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
-		}
-
-		partialState := anticheat.GetPartialGameState(pokerGame, playerID)
-		return c.JSON(partialState)
+		return c.JSON(state)
 	})
 
 	// User history

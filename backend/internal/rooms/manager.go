@@ -5,28 +5,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/redis/go-redis/v9"
+	"go-poker-arena/internal/anticheat"
+	"go-poker-arena/internal/models"
+	"go-poker-arena/internal/poker"
+	"gorm.io/gorm"
 	"strings"
 	"sync"
 	"time"
-	"go-poker-arena/internal/models"
-	"go-poker-arena/internal/poker"
-	"github.com/redis/go-redis/v9"
-	"gorm.io/gorm"
 )
 
 type Manager struct {
 	DB    *gorm.DB
 	Redis *redis.Client
-	// Games holds the in-memory live game state keyed by room ID.
-	// It is accessed concurrently from HTTP handlers and background
-	// goroutines (e.g. StartGameCountdown), so every access MUST go
-	// through the setGame/getGame/deleteGame helpers, which guard it
-	// with mu.
-	Games map[uint]*poker.Game
-	// mu guards the Games map. We use an RWMutex so that frequent
-	// reads (getGame) can proceed in parallel, while writes
-	// (setGame/deleteGame) take an exclusive lock.
-	mu sync.RWMutex
+	// mu guards both membership in games and the hands themselves.
+	games map[uint]*poker.Game
+	mu    sync.RWMutex
 }
 
 // roomCacheTTL bounds how long a cached room snapshot may be stale. Room
@@ -39,31 +33,14 @@ func NewManager(db *gorm.DB, redisClient *redis.Client) *Manager {
 	return &Manager{
 		DB:    db,
 		Redis: redisClient,
-		Games: make(map[uint]*poker.Game),
+		games: make(map[uint]*poker.Game),
 	}
 }
 
-// setGame stores a game in the Games map under an exclusive write lock.
-func (m *Manager) setGame(roomID uint, game *poker.Game) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.Games[roomID] = game
-}
-
-// getGame retrieves a game from the Games map under a shared read lock,
-// allowing concurrent reads without blocking each other.
-func (m *Manager) getGame(roomID uint) (*poker.Game, bool) {
+func (m *Manager) HasGame(roomID uint) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	game, ok := m.Games[roomID]
-	return game, ok
-}
-
-// deleteGame removes a game from the Games map under an exclusive write lock.
-func (m *Manager) deleteGame(roomID uint) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	delete(m.Games, roomID)
+	return m.games[roomID] != nil
 }
 
 // roomCacheKey returns the Redis key holding the cached room snapshot.
@@ -273,7 +250,7 @@ func (m *Manager) GetRoomPlayers(roomID uint) ([]uint, error) {
 
 func (m *Manager) StartGameCountdown(roomID uint) {
 	ctx := context.Background()
-	
+
 	// Countdown: 3, 2, 1
 	for i := 3; i > 0; i-- {
 		countdownData, _ := json.Marshal(map[string]interface{}{
@@ -284,10 +261,10 @@ func (m *Manager) StartGameCountdown(roomID uint) {
 		})
 		m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), countdownData)
 		fmt.Printf("[ROOM %d] Countdown: %d\n", roomID, i)
-		
+
 		time.Sleep(1 * time.Second)
 	}
-	
+
 	// Start the game
 	fmt.Printf("[ROOM %d] Starting game NOW!\n", roomID)
 	room, err := m.StartGame(roomID)
@@ -306,6 +283,8 @@ func (m *Manager) StartGameCountdown(roomID uint) {
 }
 
 func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	room, err := m.GetRoom(roomID)
 	if err != nil {
 		return nil, err
@@ -320,7 +299,17 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 		return nil, fmt.Errorf("need at least 2 players to start game")
 	}
 
-	// Fetch player data
+	if room.Status != "waiting" || m.games[roomID] != nil {
+		return nil, errors.New("room is not waiting")
+	}
+	// shortcut: live hands belong to one server; use durable seat reservations before adding replicas.
+	for _, hand := range m.games {
+		for _, id := range playerIDs {
+			if hand.GetPlayer(id) != nil {
+				return nil, fmt.Errorf("player %d already has an active hand", id)
+			}
+		}
+	}
 	var users []models.User
 	if err := m.DB.Where("id IN ?", playerIDs).Find(&users).Error; err != nil {
 		return nil, err
@@ -343,30 +332,23 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 		return nil, err
 	}
 
-	m.setGame(roomID, game)
-
-	ctx := context.Background()
-
-	// Update room status
-	room.Status = "playing"
-	m.DB.Model(room).Update("status", "playing")
-	// Invalidate the cached snapshot so the next read reflects "playing".
-	m.invalidateRoomCache(ctx, roomID)
-
-	// Save game to database
-	dbGame := &models.Game{
-		RoomID: roomID,
-		Status: "active",
-		Pot:    game.Pots[0].Amount,
-		Stage:  string(game.Phase),
-	}
-	if err := m.DB.Create(dbGame).Error; err != nil {
+	dbGame := &models.Game{RoomID: roomID, Status: "active", Pot: game.Pots[0].Amount, Stage: string(game.Phase)}
+	if err := m.DB.Transaction(func(tx *gorm.DB) error {
+		if err := updateOne(tx.Model(room).Where("status = ?", "waiting").Update("status", "playing")); err != nil {
+			return err
+		}
+		return tx.Create(dbGame).Error
+	}); err != nil {
 		return nil, err
 	}
 	game.ID = dbGame.ID
+	m.games[roomID] = game
+	room.Status = "playing"
+	ctx := context.Background()
+	m.invalidateRoomCache(ctx, roomID)
 
 	roomIDStr := fmt.Sprintf("%d", roomID)
-	
+
 	// 1. Send hole cards to each player privately
 	for _, player := range game.Players {
 		dealData, _ := json.Marshal(map[string]interface{}{
@@ -400,6 +382,14 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), potData)
 	fmt.Printf("[ROOM %d] Broadcast: potUpdate (pot=%d, current_bet=%d)\n", roomID, game.Pots[0].Amount, game.CurrentBet)
 
+	if game.Phase == poker.PhaseShowdown {
+		if err := m.finishGame(game, nil); err != nil {
+			return nil, err
+		}
+		room.Status = "finished"
+		return room, nil
+	}
+
 	// 4. Broadcast player turn
 	currentPlayer := game.Players[game.CurrentPosition]
 	turnData, _ := json.Marshal(map[string]interface{}{
@@ -416,7 +406,7 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 	gameStateData, _ := json.Marshal(map[string]interface{}{
 		"type":    "gameState",
 		"room_id": roomIDStr,
-		"game":    m.serializeGameState(game, 0),
+		"game":    anticheat.GetPartialGameState(game, 0),
 	})
 	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), gameStateData)
 	fmt.Printf("[ROOM %d] Broadcast: gameState\n", roomID)
@@ -424,27 +414,26 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 	return room, nil
 }
 
-func (m *Manager) GetGame(roomID uint) (interface{}, error) {
-	game, ok := m.getGame(roomID)
-	if !ok {
-		return nil, fmt.Errorf("game not found for room %d", roomID)
-	}
-	return game, nil
+func (m *Manager) ProcessAction(roomID, playerID uint, action string, amount int64) error {
+	_, err := m.ApplyAction(roomID, playerID, action, amount, nil)
+	return err
 }
 
-func (m *Manager) ProcessAction(roomID, playerID uint, action string, amount int64) error {
-	gameInterface, err := m.GetGame(roomID)
-	if err != nil {
-		return err
+// validate runs under the hand lock, before any chips or cards change.
+func (m *Manager) ApplyAction(roomID, playerID uint, action string, amount int64, validate func(*poker.Game) error) (map[string]interface{}, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	game := m.games[roomID]
+	if game == nil {
+		return nil, fmt.Errorf("game not found for room %d", roomID)
 	}
-
-	game, ok := gameInterface.(*poker.Game)
-	if !ok {
-		return fmt.Errorf("invalid game type")
+	if validate != nil {
+		if err := validate(game); err != nil {
+			return nil, err
+		}
 	}
-
 	if err := game.ProcessAction(playerID, poker.Action(action), amount); err != nil {
-		return err
+		return nil, err
 	}
 
 	ctx := context.Background()
@@ -457,51 +446,13 @@ func (m *Manager) ProcessAction(roomID, playerID uint, action string, amount int
 		"player_id": playerID,
 		"action":    action,
 		"amount":    amount,
-		"game":      m.serializeGameState(game, 0),
+		"game":      anticheat.GetPartialGameState(game, 0),
 	})
-	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), actionData)
-
-	// 2. Check if only one player remains (everyone else folded)
-	activePlayers := 0
-	var lastActivePlayer *poker.Player
-	for _, p := range game.Players {
-		if !p.Folded {
-			activePlayers++
-			lastActivePlayer = p
-		}
-	}
-	
-	if activePlayers == 1 && lastActivePlayer != nil {
-		// One player wins by fold. Delegate to the engine so the pot is
-		// awarded and game.Winners is populated authoritatively (instead of
-		// crediting chips here and recomputing winners later).
-		if err := game.AwardToLastPlayer(); err != nil {
-			return err
-		}
-
-		fmt.Printf("[ROOM %d] %s wins by fold!\n", roomID, lastActivePlayer.Username)
-		
-		// End the round
-		m.EndRound(roomID)
-		return nil
-	}
-
-	// 3. Check if game ended (showdown or finished)
+	state := anticheat.GetPartialGameState(game, playerID)
 	if game.Phase == poker.PhaseShowdown || game.Phase == poker.PhaseFinished {
-		// Broadcast showdown with all players' cards
-		showdownData, _ := json.Marshal(map[string]interface{}{
-			"type":            "showdown",
-			"room_id":         roomIDStr,
-			"community_cards": game.CommunityCards,
-			"players":         m.serializePlayersForShowdown(game),
-		})
-		m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), showdownData)
-		fmt.Printf("[ROOM %d] Showdown! Broadcasting all cards\n", roomID)
-
-		// End the round and broadcast winner
-		m.EndRound(roomID)
-		return nil
+		return state, m.finishGame(game, actionData)
 	}
+	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), actionData)
 
 	// 3. Broadcast whose turn it is next (if game is still active)
 	currentPlayer := game.Players[game.CurrentPosition]
@@ -515,125 +466,81 @@ func (m *Manager) ProcessAction(roomID, playerID uint, action string, amount int
 	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), turnData)
 	fmt.Printf("[ROOM %d] Turn switched to player %s (ID: %d, position: %d)\n", roomID, currentPlayer.Username, currentPlayer.ID, game.CurrentPosition)
 
+	return state, nil
+}
+
+func updateOne(result *gorm.DB) error {
+	if result.Error != nil {
+		return result.Error
+	}
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
 	return nil
 }
 
-func (m *Manager) DealCards(roomID uint) error {
-	gameInterface, err := m.GetGame(roomID)
+// Caller holds mu. An unfinished, cancelled hand never debited the stored balances.
+func (m *Manager) finishGame(game *poker.Game, actionData []byte) error {
+	completed := game.Phase == poker.PhaseFinished || game.Phase == poker.PhaseShowdown
+	status := "cancelled"
+	if completed {
+		status = "finished"
+	}
+	err := m.DB.Transaction(func(tx *gorm.DB) error {
+		if err := updateOne(tx.Model(&models.Game{}).Where("id = ? AND status = ?", game.ID, "active").Updates(map[string]interface{}{"status": status, "stage": string(poker.PhaseFinished)})); err != nil {
+			return err
+		}
+		if completed {
+			for _, p := range game.Players {
+				if err := updateOne(tx.Model(&models.User{}).Where("id = ?", p.ID).Update("chips", p.Chips)); err != nil {
+					return err
+				}
+			}
+		}
+		return updateOne(tx.Model(&models.Room{}).Where("id = ?", game.RoomID).Update("status", "finished"))
+	})
 	if err != nil {
 		return err
 	}
-
-	game, ok := gameInterface.(*poker.Game)
-	if !ok {
-		return fmt.Errorf("invalid game type")
-	}
-
 	ctx := context.Background()
-	dealData, _ := json.Marshal(map[string]interface{}{
-		"type":            "deal",
-		"room_id":         fmt.Sprintf("%d", roomID),
-		"phase":           game.Phase,
-		"community_cards": game.CommunityCards,
-	})
-	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), dealData)
-
+	roomID := fmt.Sprint(game.RoomID)
+	channel := "room:" + roomID
+	m.invalidateRoomCache(ctx, game.RoomID)
+	if actionData != nil {
+		m.Redis.Publish(ctx, channel, actionData)
+	}
+	if game.Phase == poker.PhaseShowdown {
+		data, _ := json.Marshal(map[string]interface{}{"type": "showdown", "room_id": roomID, "community_cards": game.CommunityCards, "players": m.serializePlayersForShowdown(game)})
+		m.Redis.Publish(ctx, channel, data)
+	}
+	end, _ := json.Marshal(map[string]interface{}{"type": "game_end", "room_id": roomID, "winners": m.getWinners(game)})
+	m.Redis.Publish(ctx, channel, end)
+	delete(m.games, game.RoomID)
 	return nil
-}
-
-func (m *Manager) EndRound(roomID uint) error {
-	gameInterface, err := m.GetGame(roomID)
-	if err != nil {
-		return err
-	}
-
-	game, ok := gameInterface.(*poker.Game)
-	if !ok {
-		return fmt.Errorf("invalid game type")
-	}
-
-	// Update player chips in database
-	for _, player := range game.Players {
-		m.DB.Model(&models.User{}).Where("id = ?", player.ID).Update("chips", player.Chips)
-	}
-
-	// Update game status
-	m.DB.Model(&models.Game{}).Where("id = ?", game.ID).Updates(map[string]interface{}{
-		"status": "finished",
-		"stage":  string(poker.PhaseFinished),
-	})
-
-	// Mark the room as finished and invalidate its cached snapshot.
-	ctx := context.Background()
-	m.DB.Model(&models.Room{}).Where("id = ?", roomID).Update("status", "finished")
-	m.invalidateRoomCache(ctx, roomID)
-
-	// Publish game end event
-	endData, _ := json.Marshal(map[string]interface{}{
-		"type":    "game_end",
-		"room_id": fmt.Sprintf("%d", roomID),
-		"winners": m.getWinners(game),
-	})
-	m.Redis.Publish(ctx, fmt.Sprintf("room:%d", roomID), endData)
-
-	m.deleteGame(roomID)
-	return nil
-}
-
-func (m *Manager) serializeGameState(game *poker.Game, forPlayerID uint) map[string]interface{} {
-	players := make([]map[string]interface{}, len(game.Players))
-	for i, p := range game.Players {
-		player := map[string]interface{}{
-			"id":        p.ID,
-			"username":  p.Username,
-			"chips":     p.Chips,
-			"bet":       p.Bet,
-			"position":  p.Position,
-			"folded":    p.Folded,
-			"all_in":    p.AllIn,
-		}
-		// Only show hole cards to the player themselves
-		if p.ID == forPlayerID || game.Phase == poker.PhaseShowdown {
-			player["hole_cards"] = p.HoleCards
-		}
-		players[i] = player
-	}
-
-	return map[string]interface{}{
-		"id":               game.ID,
-		"room_id":          game.RoomID,
-		"phase":            game.Phase,
-		"community_cards":  game.CommunityCards,
-		"players":          players,
-		"pots":             game.Pots,
-		"current_bet":      game.CurrentBet,
-		"min_raise":        game.MinRaise,
-		"current_position": game.CurrentPosition,
-	}
 }
 
 func (m *Manager) serializePlayersForShowdown(game *poker.Game) []map[string]interface{} {
 	players := make([]map[string]interface{}, len(game.Players))
 	for i, p := range game.Players {
 		player := map[string]interface{}{
-			"id":         p.ID,
-			"username":   p.Username,
-			"chips":      p.Chips,
-			"bet":        p.Bet,
-			"position":   p.Position,
-			"folded":     p.Folded,
-			"all_in":     p.AllIn,
-			"hole_cards": p.HoleCards, // Show all cards at showdown
+			"id":       p.ID,
+			"username": p.Username,
+			"chips":    p.Chips,
+			"bet":      p.Bet,
+			"position": p.Position,
+			"folded":   p.Folded,
+			"all_in":   p.AllIn,
 		}
-		
+
 		// Add hand evaluation for non-folded players
 		if !p.Folded {
+			player["hole_cards"] = p.HoleCards
 			allCards := append(p.HoleCards, game.CommunityCards...)
 			hand := poker.EvaluateHand(allCards)
 			player["hand"] = hand.Rank.String()
 			player["best_five"] = hand.BestFive
 		}
-		
+
 		players[i] = player
 	}
 	return players
@@ -685,12 +592,10 @@ func (m *Manager) ListLiveGames() []LiveGameInfo {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	out := make([]LiveGameInfo, 0, len(m.Games))
-	for roomID, g := range m.Games {
-		pot := int64(0)
-		for _, p := range g.Pots {
-			pot += p.Amount
-		}
+	out := make([]LiveGameInfo, 0, len(m.games))
+	for roomID, g := range m.games {
+		var pot int64
+		for _, p := range g.Pots { pot += p.Amount }
 		out = append(out, LiveGameInfo{
 			RoomID:      roomID,
 			GameID:      g.ID,
@@ -707,26 +612,31 @@ func (m *Manager) ListLiveGames() []LiveGameInfo {
 func (m *Manager) LiveGameCount() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return len(m.Games)
+	return len(m.games)
 }
 
 // GameState returns a sanitized full game-state snapshot for a room, or an
 // error if no live game exists. Hole cards are hidden (forPlayerID = 0).
 func (m *Manager) GameState(roomID uint) (map[string]interface{}, error) {
-	game, ok := m.getGame(roomID)
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	game, ok := m.games[roomID]
 	if !ok {
 		return nil, fmt.Errorf("no active game for room %d", roomID)
 	}
-	return m.serializeGameState(game, 0), nil
+	return anticheat.GetPartialGameState(game, 0), nil
 }
 
 // ForceEndGame ends the in-progress game in a room immediately (admin action).
-// It reuses EndRound so chips and winners are settled consistently.
+// A terminal hand retained after a storage failure is settled, not cancelled.
 func (m *Manager) ForceEndGame(roomID uint) error {
-	if _, ok := m.getGame(roomID); !ok {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	game := m.games[roomID]
+	if game == nil {
 		return fmt.Errorf("no active game for room %d", roomID)
 	}
-	return m.EndRound(roomID)
+	return m.finishGame(game, nil)
 }
 
 // KickPlayer removes a player from a room's membership set and broadcasts a
@@ -759,8 +669,12 @@ func (m *Manager) CloseRoom(roomID uint) error {
 	ctx := context.Background()
 
 	// End any in-progress game first so chips settle.
-	if _, ok := m.getGame(roomID); ok {
-		_ = m.EndRound(roomID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if game := m.games[roomID]; game != nil {
+		if err := m.finishGame(game, nil); err != nil {
+			return err
+		}
 	}
 
 	// Mark finished and clear membership + caches.

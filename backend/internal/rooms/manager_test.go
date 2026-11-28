@@ -51,7 +51,7 @@ func TestNewManager(t *testing.T) {
 		t.Error("Redis should not be nil")
 	}
 
-	if manager.Games == nil {
+	if manager.games == nil {
 		t.Error("Games map should be initialized")
 	}
 }
