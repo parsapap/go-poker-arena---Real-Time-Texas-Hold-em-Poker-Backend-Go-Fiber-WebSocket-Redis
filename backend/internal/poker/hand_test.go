@@ -259,6 +259,22 @@ func TestCompareHandsSameRank(t *testing.T) {
 	}
 }
 
+func TestRankedKickers(t *testing.T) {
+	board := []Card{{Hearts, Queen}, {Clubs, Queen}, {Diamonds, Nine}, {Spades, Four}, {Hearts, Two}}
+	a := EvaluateHand(append([]Card{{Spades, Ace}, {Clubs, Three}}, board...))
+	b := EvaluateHand(append([]Card{{Diamonds, King}, {Clubs, Jack}}, board...))
+	if CompareHands(a, b) != 1 {
+		t.Fatal("pair of queens with ace kicker must beat king kicker")
+	}
+	for _, suit := range []Suit{Hearts, Spades} {
+		high := []Card{{Hearts, Ace}, {suit, Ten}, {suit, Seven}, {suit, Five}, {suit, Two}}
+		low := []Card{{Hearts, King}, {suit, Queen}, {suit, Jack}, {suit, Nine}, {suit, Eight}}
+		if CompareHands(EvaluateHand(high), EvaluateHand(low)) != 1 {
+			t.Fatalf("ace high must win, suit %v", suit)
+		}
+	}
+}
+
 func TestCompareTie(t *testing.T) {
 	cards1 := []Card{
 		{Suit: Hearts, Rank: Ace},

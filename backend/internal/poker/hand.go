@@ -42,7 +42,7 @@ func EvaluateHand(cards []Card) *Hand {
 
 	// Generate all 5-card combinations from 7 cards
 	combinations := generateCombinations(cards, 5)
-	
+
 	for _, combo := range combinations {
 		hand := evaluateFiveCards(combo)
 		if hand.Value > bestHand.Value || (hand.Value == bestHand.Value && hand.Rank > bestHand.Rank) {
@@ -113,7 +113,7 @@ func evaluateFiveCards(cards []Card) *Hand {
 	// Flush
 	if isFlush {
 		hand.Rank = Flush
-		hand.Value = (uint32(Flush) << 20) | getHighCards(rankCounts, 5)
+		hand.Value = (uint32(Flush) << 20) | rankedSingles(rankCounts)
 		return hand
 	}
 
@@ -127,7 +127,7 @@ func evaluateFiveCards(cards []Card) *Hand {
 	// Three of a Kind
 	if len(trips) > 0 {
 		hand.Rank = ThreeOfAKind
-		kickers := getKickers(rankCounts, trips[0], 2)
+		kickers := rankedSingles(rankCounts)
 		hand.Value = (uint32(ThreeOfAKind) << 20) | (uint32(trips[0]) << 8) | kickers
 		return hand
 	}
@@ -143,14 +143,14 @@ func evaluateFiveCards(cards []Card) *Hand {
 	// One Pair
 	if len(pairs) == 1 {
 		hand.Rank = OnePair
-		kickers := getKickers(rankCounts, pairs[0], 3)
+		kickers := rankedSingles(rankCounts)
 		hand.Value = (uint32(OnePair) << 20) | (uint32(pairs[0]) << 12) | kickers
 		return hand
 	}
 
 	// High Card
 	hand.Rank = HighCard
-	hand.Value = (uint32(HighCard) << 20) | getHighCards(rankCounts, 5)
+	hand.Value = (uint32(HighCard) << 20) | rankedSingles(rankCounts)
 	return hand
 }
 
@@ -200,34 +200,20 @@ func getKicker(rankCounts []int, exclude ...Rank) Rank {
 	return Two
 }
 
-func getKickers(rankCounts []int, exclude Rank, count int) uint32 {
-	kickers := uint32(0)
-	found := 0
-	for rank := Ace; rank >= Two && found < count; rank-- {
-		if rank != exclude && rankCounts[rank] > 0 {
-			kickers |= uint32(rank) << uint(found*4)
-			found++
+func rankedSingles(rankCounts []int) uint32 {
+	var value uint32
+	for rank := Ace; rank >= Two; rank-- {
+		if rankCounts[rank] == 1 {
+			value = value<<4 | uint32(rank)
 		}
 	}
-	return kickers
-}
-
-func getHighCards(rankCounts []int, count int) uint32 {
-	cards := uint32(0)
-	found := 0
-	for rank := Ace; rank >= Two && found < count; rank-- {
-		if rankCounts[rank] > 0 {
-			cards |= uint32(rank) << uint(found*4)
-			found++
-		}
-	}
-	return cards
+	return value
 }
 
 func generateCombinations(cards []Card, k int) [][]Card {
 	var result [][]Card
 	var combination []Card
-	
+
 	var generate func(start, k int)
 	generate = func(start, k int) {
 		if k == 0 {
@@ -236,14 +222,14 @@ func generateCombinations(cards []Card, k int) [][]Card {
 			result = append(result, combo)
 			return
 		}
-		
+
 		for i := start; i <= len(cards)-k; i++ {
 			combination = append(combination, cards[i])
 			generate(i+1, k-1)
 			combination = combination[:len(combination)-1]
 		}
 	}
-	
+
 	generate(0, k)
 	return result
 }
@@ -256,13 +242,13 @@ func CompareHands(hand1, hand2 *Hand) int {
 	if hand1.Rank < hand2.Rank {
 		return -1
 	}
-	
+
 	if hand1.Value > hand2.Value {
 		return 1
 	}
 	if hand1.Value < hand2.Value {
 		return -1
 	}
-	
+
 	return 0
 }
