@@ -282,7 +282,9 @@ func setupAuthRoutes(app *fiber.App, authService *auth.Service) {
 		}
 
 		user.LastIP = c.IP()
-		authService.UpdateUser(user)
+		if err := authService.UpdateLastIP(user.ID, user.LastIP); err != nil {
+			logger.Warn().Err(err).Uint("user_id", user.ID).Msg("Failed to record login IP")
+		}
 
 		token, err := middleware.GenerateTokenWithRole(user.ID, user.Username, user.IsAdmin)
 		if err != nil {
