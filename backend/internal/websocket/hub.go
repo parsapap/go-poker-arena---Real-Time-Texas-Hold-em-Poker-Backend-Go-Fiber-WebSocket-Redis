@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"github.com/redis/go-redis/v9"
+	"log"
 )
 
 type Hub struct {
@@ -92,9 +92,13 @@ func (h *Hub) routeEvent(event *redis.Message) {
 		log.Printf("error unmarshaling redis message: %v", err)
 		return
 	}
-	if message.Type == "deal" && message.PlayerID != 0 && event.Channel == fmt.Sprintf("deal:%s:%d", message.RoomID, message.PlayerID) {
-		h.deliver(&message, message.PlayerID)
-	} else if event.Channel == "room:"+message.RoomID && message.HoleCards == nil {
+	if message.Type == "joined" || message.Type == "deal" && message.PlayerID != 0 {
+		if message.PlayerID != 0 && event.Channel == fmt.Sprintf("deal:%s:%d", message.RoomID, message.PlayerID) {
+			h.deliver(&message, message.PlayerID)
+		}
+		return
+	}
+	if event.Channel == "room:"+message.RoomID && message.HoleCards == nil {
 		h.deliver(&message, 0)
 	}
 }

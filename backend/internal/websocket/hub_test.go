@@ -2,9 +2,9 @@ package websocket
 
 import (
 	"encoding/json"
-	"testing"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
+	"testing"
 )
 
 func setupTestRedis(t *testing.T) (*redis.Client, *miniredis.Miniredis) {
@@ -67,9 +67,13 @@ func TestDealOnlyReachesOwnerInRoom(t *testing.T) {
 	for _, channel := range []string{"room:7", "deal:7:2", "deal:8:1", "deal:7:1"} {
 		h.routeEvent(&redis.Message{Channel: channel, Payload: deal})
 	}
+	snapshot := `{"type":"joined","room_id":"7","player_id":1,"game":{"players":[{"id":1,"hole_cards":["As","Kh"]}]}}`
+	for _, channel := range []string{"room:7", "deal:7:2", "deal:8:1", "deal:7:1"} {
+		h.routeEvent(&redis.Message{Channel: channel, Payload: snapshot})
+	}
 	h.routeEvent(&redis.Message{Channel: "room:7", Payload: `{"type":"playerTurn","room_id":"7","player_id":1}`})
 
-	for c, want := range map[*Client][]string{owner: {"deal", "playerTurn"}, opponent: {"playerTurn"}, otherRoom: {}} {
+	for c, want := range map[*Client][]string{owner: {"deal", "joined", "playerTurn"}, opponent: {"playerTurn"}, otherRoom: {}} {
 		if n := len(c.Send); n != len(want) {
 			t.Fatalf("user %d received %d frames, want %v", c.UserID, n, want)
 		}

@@ -3,9 +3,10 @@ package websocket
 import (
 	"encoding/json"
 	"fmt"
-	"log"
-	"time"
 	"github.com/gofiber/websocket/v2"
+	"log"
+	"strconv"
+	"time"
 )
 
 const (
@@ -23,35 +24,35 @@ type Client struct {
 	Username    string
 	RoomID      string
 	RoomManager interface {
-		JoinRoom(roomID, userID uint) error
+		JoinSocket(roomID, userID uint) error
 		ProcessAction(roomID, playerID uint, action string, amount int64) error
 	}
 }
 
 type Message struct {
-	Type      string                 `json:"type"`
-	RoomID    string                 `json:"room_id,omitempty"`
-	UserID    uint                   `json:"user_id,omitempty"`
-	Username  string                 `json:"username,omitempty"`
-	Payload   interface{}            `json:"payload,omitempty"`
-	Data      map[string]interface{} `json:"data,omitempty"`
+	Type     string                 `json:"type"`
+	RoomID   string                 `json:"room_id,omitempty"`
+	UserID   uint                   `json:"user_id,omitempty"`
+	Username string                 `json:"username,omitempty"`
+	Payload  interface{}            `json:"payload,omitempty"`
+	Data     map[string]interface{} `json:"data,omitempty"`
 	// Game event fields
-	Countdown      int                    `json:"countdown,omitempty"`
-	Message        string                 `json:"message,omitempty"`
-	Phase          string                 `json:"phase,omitempty"`
-	Pot            int64                  `json:"pot,omitempty"`
-	Game           interface{}            `json:"game,omitempty"`
+	Countdown int         `json:"countdown,omitempty"`
+	Message   string      `json:"message,omitempty"`
+	Phase     string      `json:"phase,omitempty"`
+	Pot       int64       `json:"pot,omitempty"`
+	Game      interface{} `json:"game,omitempty"`
 	// Deal fields
-	PlayerID       uint                   `json:"player_id,omitempty"`
-	HoleCards      interface{}            `json:"hole_cards,omitempty"`
-	CommunityCards interface{}            `json:"community_cards,omitempty"`
+	PlayerID       uint        `json:"player_id,omitempty"`
+	HoleCards      interface{} `json:"hole_cards,omitempty"`
+	CommunityCards interface{} `json:"community_cards,omitempty"`
 	// Action fields
-	Action         string                 `json:"action,omitempty"`
-	Amount         int64                  `json:"amount,omitempty"`
-	CurrentBet     int64                  `json:"current_bet,omitempty"`
+	Action     string `json:"action,omitempty"`
+	Amount     int64  `json:"amount,omitempty"`
+	CurrentBet int64  `json:"current_bet,omitempty"`
 	// Showdown/Game end fields
-	Winners        interface{}            `json:"winners,omitempty"`
-	Players        interface{}            `json:"players,omitempty"`
+	Winners interface{} `json:"winners,omitempty"`
+	Players interface{} `json:"players,omitempty"`
 }
 
 func (c *Client) ReadPump() {
@@ -73,6 +74,16 @@ func (c *Client) ReadPump() {
 		c.Conn.SetReadDeadline(time.Now().Add(pongWait))
 		return nil
 	})
+
+	var roomID uint
+	if c.RoomID != "lobby" {
+		id, err := strconv.ParseUint(c.RoomID, 10, strconv.IntSize)
+		if err != nil || id == 0 {
+			return
+		}
+		roomID = uint(id)
+	}
+	joined := false
 
 	for {
 		_, message, err := c.Conn.ReadMessage()
@@ -116,88 +127,40 @@ func (c *Client) ReadPump() {
 			continue
 		}
 
-		// Handle join message
 		if msg.Type == "join" {
-			log.Printf("[DEBUG] Attempting to add client to room user_id=%d room_id=%s username=%s", c.UserID, c.RoomID, c.Username)
-			
-			// Add player to room via RoomManager
-			if c.RoomManager != nil {
-				var roomID uint
-				fmt.Sscanf(c.RoomID, "%d", &roomID)
-				
-				if err := c.RoomManager.JoinRoom(roomID, c.UserID); err != nil {
-					log.Printf("[ERROR] Failed to join room: %v", err)
-					
-					// Send error to client but keep connection alive
-					errorMsg := Message{
-						Type: "error",
-						Data: map[string]interface{}{
-							"message": fmt.Sprintf("Failed to join room: %v", err),
-						},
-					}
-					if data, err := json.Marshal(errorMsg); err == nil {
-						select {
-						case c.Send <- data:
-						default:
-							log.Printf("[WARN] Could not send error message, channel full")
-						}
-					}
-					continue // Skip to next message, don't send join confirmation
-				}
+			if joined || roomID == 0 || c.RoomManager == nil {
+				continue
 			}
-			
-			log.Printf("[INFO] Client joined room user_id=%d room_id=%s", c.UserID, c.RoomID)
-			
-			// Send join confirmation to client
-			confirmMsg := Message{
-				Type: "joined",
-				Data: map[string]interface{}{
-					"room_id":  c.RoomID,
-					"user_id":  c.UserID,
-					"username": c.Username,
-				},
-			}
-			
-			if data, err := json.Marshal(confirmMsg); err == nil {
+			if err := c.RoomManager.JoinSocket(roomID, c.UserID); err != nil {
+				data, _ := json.Marshal(Message{Type: "error", Data: map[string]interface{}{"message": err.Error(), "join_failed": true}})
 				select {
 				case c.Send <- data:
 				default:
-					log.Printf("[WARN] Could not send join confirmation, channel full")
+					return
 				}
+				continue
 			}
-			
-			// Broadcast playerJoined to all clients in room
-			joinedMsg := Message{
-				Type:     "playerJoined",
-				RoomID:   c.RoomID,
-				UserID:   c.UserID,
-				Username: c.Username,
-			}
-			c.Hub.Broadcast <- &joinedMsg
-			continue // Don't broadcast the original join message again
+			joined = true
+			c.Hub.Broadcast <- &Message{Type: "playerJoined", RoomID: c.RoomID, UserID: c.UserID, Username: c.Username}
+			continue
+		}
+		if !joined {
+			continue
 		}
 
 		// Handle game actions
 		if msg.Type == "action" {
 			log.Printf("[DEBUG] Received action from user %d: %+v", c.UserID, msg.Payload)
-			
-			if c.RoomManager == nil {
-				log.Printf("[ERROR] RoomManager is nil for user %d", c.UserID)
-				continue
-			}
-			
-			var roomID uint
-			fmt.Sscanf(c.RoomID, "%d", &roomID)
-			
+
 			if payload, ok := msg.Payload.(map[string]interface{}); ok {
 				action, _ := payload["action"].(string)
 				amount := int64(0)
 				if amt, ok := payload["amount"].(float64); ok {
 					amount = int64(amt)
 				}
-				
+
 				log.Printf("[DEBUG] Processing action: room=%d user=%d action=%s amount=%d", roomID, c.UserID, action, amount)
-				
+
 				if err := c.RoomManager.ProcessAction(roomID, c.UserID, action, amount); err != nil {
 					log.Printf("[ERROR] ProcessAction failed: %v", err)
 					// Send error back to client
@@ -222,7 +185,7 @@ func (c *Client) ReadPump() {
 		}
 
 		// Game events originate on the server, not on client connections.
-		if msg.Type == "chat" || msg.Type == "leave" {
+		if msg.Type == "chat" {
 			c.Hub.Broadcast <- &Message{Type: msg.Type, RoomID: c.RoomID, UserID: c.UserID, Username: c.Username, Payload: msg.Payload}
 		}
 	}

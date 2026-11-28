@@ -379,25 +379,8 @@ func setupAPIRoutes(api fiber.Router, roomManager *rooms.Manager, historyService
 
 		userID := c.Locals("user_id").(uint)
 
-		// Check if room exists and has space
-		room, err := roomManager.GetRoom(uint(roomID))
-		if err != nil {
-			return c.Status(404).JSON(fiber.Map{"error": "Room not found"})
-		}
-
-		// Get current player count
-		players, err := roomManager.GetRoomPlayers(uint(roomID))
-		if err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": "Failed to check room capacity"})
-		}
-
-		if len(players) >= room.MaxPlayers {
-			return c.Status(400).JSON(fiber.Map{"error": "Room is full"})
-		}
-
-		// Join the room
 		if err := roomManager.JoinRoom(uint(roomID), userID); err != nil {
-			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+			return c.Status(400).JSON(fiber.Map{"error": err.Error()})
 		}
 
 		logger.Info().Uint("user_id", userID).Uint("room_id", uint(roomID)).Msg("Player joined room")

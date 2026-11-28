@@ -48,7 +48,7 @@ function GamePageContent() {
   useEffect(() => {
     if (winner) {
       if (winner.id === user?.id) {
-        addToast('win', `🎉 You won $${winner.amount} with ${winner.hand}!`)
+        addToast('win', `You won $${winner.amount}${winner.hand ? ` with ${winner.hand}` : ''}!`)
         setShowChipRain(true)
         if (soundEnabled) soundManager.playWinFanfare()
         setTimeout(() => setShowChipRain(false), 4000)
@@ -75,6 +75,7 @@ function GamePageContent() {
   const me = players.find((p) => p.id === user?.id)
   const myChips = me?.chips ?? user?.chips ?? 0 // remaining stack
   const myBet = me?.bet ?? 0                     // already committed this round
+  const toCall = Math.min(myChips, Math.max(0, currentBet - myBet))
   const maxRaiseTo = myBet + myChips             // total bet if going all-in
   const minRaiseTo = Math.max((currentBet || 0) * 2, (currentBet || 0) + 20, 20)
 
@@ -187,16 +188,10 @@ function GamePageContent() {
               </h2>
               <p className="text-2xl text-emerald-400 font-bold mb-1">${winner.amount}</p>
               <p className="text-gray-400 mb-6">{winner.hand}</p>
-              <div className="flex gap-3">
-                <button onClick={() => { useGameStore.getState().setWinner(null); useGameStore.getState().setPhase('waiting') }}
-                  className="flex-1 py-3 bg-emerald-600 hover:bg-emerald-500 rounded-xl font-semibold transition">
-                  Play Again
-                </button>
-                <button onClick={() => router.push('/')}
-                  className="flex-1 py-3 bg-gray-700 hover:bg-gray-600 rounded-xl font-semibold transition">
-                  Leave
-                </button>
-              </div>
+              <button onClick={() => router.push('/')}
+                className="w-full py-3 bg-gray-700 hover:bg-gray-600 rounded-xl font-semibold transition">
+                Back to Lobby
+              </button>
             </motion.div>
           </motion.div>
         )}
@@ -306,7 +301,7 @@ function GamePageContent() {
 
         {/* Action Bar */}
         <AnimatePresence>
-          {myTurn && (
+          {isConnected && myTurn && (
             <motion.div initial={{ y: 100, opacity: 0 }} animate={{ y: 0, opacity: 1 }} exit={{ y: 100, opacity: 0 }}
               className="mt-auto bg-gray-900/95 backdrop-blur rounded-t-2xl sm:rounded-2xl p-3 sm:p-4 mx-auto w-full max-w-lg border-t sm:border border-white/10">
               
@@ -334,9 +329,9 @@ function GamePageContent() {
                   className="py-3 sm:py-4 rounded-xl font-bold text-sm sm:text-base bg-red-500/20 border border-red-500/50 text-red-400 active:bg-red-500/30">
                   Fold
                 </motion.button>
-                <motion.button whileTap={{ scale: 0.95 }} onClick={() => handleAction(currentBet > 0 ? 'call' : 'check')}
+                <motion.button whileTap={{ scale: 0.95 }} onClick={() => handleAction(toCall > 0 ? 'call' : 'check')}
                   className="py-3 sm:py-4 rounded-xl font-bold text-sm sm:text-base bg-gray-700 border border-gray-600 active:bg-gray-600">
-                  {currentBet > 0 ? `Call $${currentBet}` : 'Check'}
+                  {toCall > 0 ? `Call $${toCall}` : 'Check'}
                 </motion.button>
                 <motion.button whileTap={{ scale: 0.95 }} onClick={handleRaise}
                   className="py-3 sm:py-4 rounded-xl font-bold text-sm sm:text-base bg-emerald-600 active:bg-emerald-500 shadow-lg shadow-emerald-500/30">

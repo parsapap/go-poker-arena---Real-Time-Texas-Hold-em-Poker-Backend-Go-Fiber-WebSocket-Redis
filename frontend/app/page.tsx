@@ -246,13 +246,6 @@ export default function LobbyPage() {
       const token = localStorage.getItem('token')
       const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080'
       
-      // Check if room is full before joining
-      const room = rooms.find(r => r.id === roomId)
-      if (room && room.player_count && room.player_count >= room.max_players) {
-        alert('This room is full. Please choose another room.')
-        return
-      }
-      
       // Attempt to join the room
       const response = await fetch(`${apiUrl}/api/rooms/${roomId}/join`, {
         method: 'POST',

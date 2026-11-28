@@ -2,8 +2,10 @@ package rooms
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
+	"time"
 
 	"go-poker-arena/internal/models"
 	"go-poker-arena/internal/poker"
@@ -127,6 +129,50 @@ func TestConcurrentTablesAndCancellation(t *testing.T) {
 	}
 	if _, err := m.StartGame(first + second.ID - id); err != nil {
 		t.Fatal("seat not released:", err)
+	}
+}
+
+func TestJoinSocketRestoresOnlySeatedPlayersCards(t *testing.T) {
+	m, roomID := fundedTable(t, 1000)
+	if _, err := m.StartGame(roomID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.JoinSocket(roomID, 999); err == nil {
+		t.Fatal("unseated user joined active hand")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	channel := fmt.Sprintf("deal:%d:1", roomID)
+	sub := m.Redis.Subscribe(ctx, channel)
+	defer sub.Close()
+	if _, err := sub.Receive(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.JoinSocket(roomID, 1); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := sub.ReceiveMessage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state struct {
+		Type string `json:"type"`
+		Game struct {
+			Players         []poker.Player  `json:"players"`
+			CurrentPosition int             `json:"current_position"`
+			Phase           poker.GamePhase `json:"phase"`
+		} `json:"game"`
+	}
+	if err := json.Unmarshal([]byte(msg.Payload), &state); err != nil {
+		t.Fatal(err)
+	}
+	if state.Type != "joined" || state.Game.Phase != poker.PhasePreFlop || len(state.Game.Players) != 2 || state.Game.Players[state.Game.CurrentPosition].ID != 1 {
+		t.Fatalf("incorrect recovery state: %+v", state)
+	}
+	for _, p := range state.Game.Players {
+		if (p.ID == 1 && len(p.HoleCards) != 2) || (p.ID != 1 && len(p.HoleCards) != 0) {
+			t.Fatalf("incorrect cards for seat %d", p.ID)
+		}
 	}
 }
 

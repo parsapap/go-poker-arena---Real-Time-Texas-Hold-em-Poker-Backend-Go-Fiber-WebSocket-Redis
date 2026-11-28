@@ -161,12 +161,56 @@ func (m *Manager) ListRooms() ([]models.Room, error) {
 }
 
 func (m *Manager) JoinRoom(roomID, userID uint) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.joinRoom(roomID, userID)
+}
+
+func (m *Manager) JoinSocket(roomID, userID uint) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.joinRoom(roomID, userID); err != nil {
+		return err
+	}
+	msg := map[string]interface{}{"type": "joined", "room_id": fmt.Sprint(roomID), "player_id": userID}
+	if game := m.games[roomID]; game != nil {
+		state := anticheat.GetPartialGameState(game, userID)
+		if game.Phase == poker.PhaseShowdown {
+			for _, player := range state["players"].([]map[string]interface{}) {
+				if player["id"] != userID {
+					delete(player, "hole_cards")
+				}
+			}
+		}
+		msg["game"] = state
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	// Publishing under the hand lock orders recovery with subsequent game events.
+	return m.Redis.Publish(context.Background(), fmt.Sprintf("deal:%d:%d", roomID, userID), data).Err()
+}
+
+func (m *Manager) joinRoom(roomID, userID uint) error {
 	ctx := context.Background()
 	key := fmt.Sprintf("room:%d:players", roomID)
 
 	room, err := m.GetRoom(roomID)
 	if err != nil {
 		return err
+	}
+	if game := m.games[roomID]; game != nil {
+		if game.GetPlayer(userID) != nil {
+			seated, err := m.Redis.SIsMember(ctx, key, userID).Result()
+			if err != nil || seated {
+				return err
+			}
+		}
+		return errors.New("you do not have a seat in this hand")
+	}
+	if room.Status != "waiting" {
+		return errors.New("room is not waiting")
 	}
 
 	// Add the player first, then read the authoritative member count. Reading
@@ -194,18 +238,18 @@ func (m *Manager) JoinRoom(roomID, userID uint) error {
 	if added == 1 {
 		fmt.Printf("[ROOM %d] Player %d joined → %d players total\n", roomID, userID, newCount)
 	}
-	
+
 	if newCount >= 2 && room.Status == "waiting" {
 		// Check if game is not already starting
 		startingKey := fmt.Sprintf("room:%d:starting", roomID)
 		isStarting, _ := m.Redis.Exists(ctx, startingKey).Result()
-		
+
 		if isStarting == 0 {
 			// Mark as starting to prevent duplicate starts (5 seconds)
 			m.Redis.SetEx(ctx, startingKey, "1", 5*time.Second)
-			
+
 			fmt.Printf("[ROOM %d] %d players → starting game in 3s\n", roomID, newCount)
-			
+
 			// Start countdown in goroutine
 			go m.StartGameCountdown(roomID)
 		}
