@@ -37,6 +37,54 @@ func NewManager(db *gorm.DB, redisClient *redis.Client) *Manager {
 	}
 }
 
+func (m *Manager) RestoreActiveGames() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var rows []models.Game
+	if err := m.DB.Where("status = ?", "active").Find(&rows).Error; err != nil {
+		return err
+	}
+	ctx := context.Background()
+	players := make(map[uint]bool)
+	rooms := make(map[uint]bool)
+	for _, row := range rows {
+		if len(row.Snapshot) == 0 {
+			// Older servers never checkpointed active hands or debited stored balances.
+			if err := m.DB.Transaction(func(tx *gorm.DB) error {
+				if err := updateOne(tx.Model(&row).Update("status", "cancelled")); err != nil {
+					return err
+				}
+				return tx.Model(&models.Room{}).Where("id = ? AND status = ?", row.RoomID, "playing").Update("status", "finished").Error
+			}); err != nil {
+				return err
+			}
+			m.invalidateRoomCache(ctx, row.RoomID)
+			continue
+		}
+		game, err := poker.RestoreCheckpoint(row.Snapshot)
+		if err != nil || game.RoomID != row.RoomID || rooms[row.RoomID] {
+			return fmt.Errorf("invalid checkpoint for game %d in room %d", row.ID, row.RoomID)
+		}
+		rooms[row.RoomID] = true
+		game.ID = row.ID
+		for _, p := range game.Players {
+			if players[p.ID] {
+				return fmt.Errorf("player %d has multiple active hands", p.ID)
+			}
+			players[p.ID] = true
+		}
+		if game.Phase == poker.PhaseShowdown || game.Phase == poker.PhaseFinished {
+			if err := m.finishGame(game, nil); err != nil {
+				return err
+			}
+			continue
+		}
+		m.games[row.RoomID] = game
+		m.invalidateRoomCache(ctx, row.RoomID)
+	}
+	return nil
+}
+
 func (m *Manager) HasGame(roomID uint) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -376,7 +424,11 @@ func (m *Manager) StartGame(roomID uint) (*models.Room, error) {
 		return nil, err
 	}
 
-	dbGame := &models.Game{RoomID: roomID, Status: "active", Pot: game.Pots[0].Amount, Stage: string(game.Phase)}
+	snapshot, err := game.Checkpoint()
+	if err != nil {
+		return nil, err
+	}
+	dbGame := &models.Game{RoomID: roomID, Status: "active", Pot: game.Pots[0].Amount, Stage: string(game.Phase), Snapshot: snapshot}
 	if err := m.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updateOne(tx.Model(room).Where("status = ?", "waiting").Update("status", "playing")); err != nil {
 			return err
@@ -476,9 +528,20 @@ func (m *Manager) ApplyAction(roomID, playerID uint, action string, amount int64
 			return nil, err
 		}
 	}
-	if err := game.ProcessAction(playerID, poker.Action(action), amount); err != nil {
+	next := game.Clone()
+	if err := next.ProcessAction(playerID, poker.Action(action), amount); err != nil {
 		return nil, err
 	}
+	snapshot, err := next.Checkpoint()
+	if err != nil {
+		return nil, err
+	}
+	if err := updateOne(m.DB.Model(&models.Game{}).Where("id = ? AND status = ?", next.ID, "active").Updates(map[string]interface{}{
+		"snapshot": snapshot, "stage": string(next.Phase), "pot": next.Pots[0].Amount,
+	})); err != nil {
+		return nil, err
+	}
+	*game = *next
 
 	ctx := context.Background()
 	roomIDStr := fmt.Sprintf("%d", roomID)
@@ -531,7 +594,7 @@ func (m *Manager) finishGame(game *poker.Game, actionData []byte) error {
 		status = "finished"
 	}
 	err := m.DB.Transaction(func(tx *gorm.DB) error {
-		if err := updateOne(tx.Model(&models.Game{}).Where("id = ? AND status = ?", game.ID, "active").Updates(map[string]interface{}{"status": status, "stage": string(poker.PhaseFinished)})); err != nil {
+		if err := updateOne(tx.Model(&models.Game{}).Where("id = ? AND status = ?", game.ID, "active").Updates(map[string]interface{}{"status": status, "stage": string(poker.PhaseFinished), "snapshot": nil})); err != nil {
 			return err
 		}
 		if completed {

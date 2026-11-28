@@ -90,6 +90,9 @@ func main() {
 	go hub.RunContext(rootCtx)
 
 	roomManager := rooms.NewManager(db, redisClient)
+	if err := roomManager.RestoreActiveGames(); err != nil {
+		logger.Fatal().Err(err).Msg("Failed to restore active hands")
+	}
 	leaderboardManager := leaderboard.NewLeaderboard(redisClient)
 	matchmakingQueue := matchmaking.NewQueue(redisClient)
 	rateLimiter := middleware.NewRateLimiter(redisClient)

@@ -32,6 +32,14 @@ func RunMigrations(db *gorm.DB, autoMigrate bool) error {
 		return err
 	}
 
+	if !db.Migrator().HasTable(&models.Game{}) {
+		return fmt.Errorf("games table missing; initialize the database schema before starting")
+	}
+	if !db.Migrator().HasColumn(&models.Game{}, "Snapshot") {
+		if err := db.Migrator().AddColumn(&models.Game{}, "Snapshot"); err != nil {
+			return fmt.Errorf("add active hand checkpoint column: %w", err)
+		}
+	}
 	logger.Info().Str("version", currentVersion).Msg("Current database version")
 	return nil
 }

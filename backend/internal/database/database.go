@@ -2,6 +2,8 @@ package database
 
 import (
 	"fmt"
+	"log"
+	"os"
 	"time"
 
 	"go-poker-arena/internal/logger"
@@ -23,7 +25,7 @@ type PoolConfig struct {
 func Connect(dsn string, pool PoolConfig) (*gorm.DB, error) {
 	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{
 		// Quiet GORM's own logger; we use structured zerolog elsewhere.
-		Logger: gormlogger.Default.LogMode(gormlogger.Warn),
+		Logger: gormlogger.New(log.New(os.Stderr, "", log.LstdFlags), gormlogger.Config{LogLevel: gormlogger.Warn, ParameterizedQueries: true}),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)

@@ -1,8 +1,10 @@
 package poker
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 )
 
@@ -87,6 +89,54 @@ type Game struct {
 	// AwardToLastPlayer(). EndRound/broadcasting should read this instead of
 	// recomputing winners independently.
 	Winners []Winner `json:"winners"`
+}
+
+func (g *Game) Clone() *Game {
+	next := *g
+	next.Players = make([]*Player, len(g.Players))
+	for i, p := range g.Players {
+		player := *p
+		player.HoleCards = slices.Clone(p.HoleCards)
+		next.Players[i] = &player
+	}
+	next.CommunityCards = slices.Clone(g.CommunityCards)
+	next.Deck = &Deck{Cards: g.Deck.Cards}
+	return &next
+}
+
+// The checkpoint includes the private deck and betting flags omitted from game JSON.
+type checkpoint struct {
+	*Game
+	DeckCards []Card `json:"deck_cards"`
+	Acted     []bool `json:"acted"`
+}
+
+func (g *Game) Checkpoint() ([]byte, error) {
+	state := checkpoint{Game: g, DeckCards: g.Deck.Cards, Acted: make([]bool, len(g.Players))}
+	for i, p := range g.Players {
+		state.Acted[i] = p.acted
+	}
+	return json.Marshal(state)
+}
+
+func RestoreCheckpoint(data []byte) (*Game, error) {
+	state := checkpoint{Game: &Game{}}
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, err
+	}
+	g := state.Game
+	if len(g.Players) < 2 || len(g.Players) != len(state.Acted) || len(state.DeckCards) != 52-2*len(g.Players)-len(g.CommunityCards) ||
+		g.CurrentPosition < 0 || g.CurrentPosition >= len(g.Players) || g.DealerPosition < 0 || g.DealerPosition >= len(g.Players) {
+		return nil, errors.New("incomplete hand checkpoint")
+	}
+	g.Deck = &Deck{Cards: state.DeckCards}
+	for i, p := range g.Players {
+		if p == nil || len(p.HoleCards) != 2 {
+			return nil, errors.New("invalid player in checkpoint")
+		}
+		p.acted = state.Acted[i]
+	}
+	return g, nil
 }
 
 func NewGame(roomID uint, players []*Player, smallBlind, bigBlind int64) *Game {

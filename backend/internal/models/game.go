@@ -1,8 +1,8 @@
 package models
 
 import (
-	"time"
 	"gorm.io/gorm"
+	"time"
 )
 
 type Game struct {
@@ -15,4 +15,5 @@ type Game struct {
 	Status    string         `gorm:"default:'active'" json:"status"` // active, finished
 	Pot       int64          `gorm:"default:0" json:"pot"`
 	Stage     string         `gorm:"default:'preflop'" json:"stage"` // preflop, flop, turn, river, showdown
+	Snapshot  []byte         `json:"-"`
 }

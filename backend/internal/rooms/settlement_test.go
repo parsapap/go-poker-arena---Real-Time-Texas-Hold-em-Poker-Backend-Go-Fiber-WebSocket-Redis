@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 	"time"
 
@@ -84,7 +85,8 @@ func TestRiverFoldSettlesOnceAfterWriteFailure(t *testing.T) {
 	if err := m.DB.Exec(`DROP TRIGGER fail_write`).Error; err != nil {
 		t.Fatal(err)
 	}
-	if err := m.ForceEndGame(id); err != nil {
+	m = NewManager(m.DB, m.Redis)
+	if err := m.RestoreActiveGames(); err != nil {
 		t.Fatal(err)
 	}
 	money = balances(t, m)
@@ -93,6 +95,49 @@ func TestRiverFoldSettlesOnceAfterWriteFailure(t *testing.T) {
 	}
 	if err := m.ForceEndGame(id); err == nil {
 		t.Fatal("settled hand still live")
+	}
+}
+
+func TestRestoreHandContinuesWithSameDeckAndTurn(t *testing.T) {
+	m, id := fundedTable(t, 1000)
+	if _, err := m.StartGame(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ProcessAction(id, 1, "call", 0); err != nil {
+		t.Fatal(err)
+	}
+	before := m.games[id]
+	restored := NewManager(m.DB, m.Redis)
+	if err := restored.RestoreActiveGames(); err != nil {
+		t.Fatal(err)
+	}
+	after := restored.games[id]
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("restored hand differs from saved hand")
+	}
+	wantFlop := append([]poker.Card(nil), before.Deck.Cards[:3]...)
+	if err := restored.ProcessAction(id, 2, "check", 0); err != nil {
+		t.Fatal(err)
+	}
+	if after.Phase != poker.PhaseFlop || !reflect.DeepEqual(after.CommunityCards, wantFlop) {
+		t.Fatal("resumed hand did not use the original next three cards")
+	}
+}
+
+func TestFailedCheckpointLeavesTurnUnchanged(t *testing.T) {
+	m, id := fundedTable(t, 1000)
+	if _, err := m.StartGame(id); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DB.Exec(`CREATE TRIGGER reject_checkpoint BEFORE UPDATE OF snapshot ON games BEGIN SELECT RAISE(ABORT, 'offline'); END`).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ProcessAction(id, 1, "call", 0); err == nil {
+		t.Fatal("accepted a move that could not be saved")
+	}
+	g := m.games[id]
+	if g.CurrentPosition != 0 || g.Players[0].Bet != 10 || g.Players[0].Chips != 990 {
+		t.Fatal("failed move changed live state")
 	}
 }
 
